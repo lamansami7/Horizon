@@ -1,4 +1,4 @@
-// Validation and consistency checks for the HS Engine NNUE subsystem.
+// Validation and consistency checks for the Horizon NNUE subsystem.
 //
 // Verifies:
 //   1. model metadata / checksum validation (including corrupted models)

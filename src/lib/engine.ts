@@ -1,4 +1,4 @@
-// Browser wrapper around HS Engine, the chess engine written for this project.
+// Browser wrapper around Horizon, the chess engine written for this project.
 //
 // The engine runs in a Web Worker and is written from scratch for this project.
 // Move choice happens in the caller on top of these candidates. The engine
@@ -114,7 +114,7 @@ export class Engine {
     };
     worker.onerror = () => {
       if (this.worker !== worker) return;
-      const error = new Error("HS Engine could not load. Refresh to try again.");
+      const error = new Error("Horizon could not load. Refresh to try again.");
       this.fail(error);
     };
     worker.postMessage({ id: 0, type: "ping" } satisfies WorkerRequest);
@@ -152,7 +152,7 @@ export class Engine {
     clearTimeout(pending.timer);
     this.pending = null;
     if (message.type === "error") {
-      pending.reject(new Error(message.message || "HS Engine search failed."));
+      pending.reject(new Error(message.message || "Horizon search failed."));
       return;
     }
     pending.resolve(message.result);
@@ -188,7 +188,7 @@ export class Engine {
         this.worker?.terminate();
         this.worker = null;
         this.spawn();
-        reject(new Error("HS Engine took too long and was restarted."));
+        reject(new Error("Horizon took too long and was restarted."));
       }, Math.max(1000, options.movetime) + 8000);
 
       this.pending = { id, resolve, reject, onInfo, timer, fen };
@@ -207,7 +207,7 @@ export class Engine {
           if (this.pending?.id !== id) return;
           clearTimeout(timer);
           this.pending = null;
-          reject(error instanceof Error ? error : new Error("HS Engine unavailable."));
+          reject(error instanceof Error ? error : new Error("Horizon unavailable."));
         });
     });
   }
@@ -219,7 +219,7 @@ export class Engine {
     const pending = this.pending;
     this.pending = null;
     // Terminate the busy worker: a synchronous search cannot read a stop
-    // message, and replacing the worker is immediate for HS Engine.
+    // message, and replacing the worker is immediate for Horizon.
     this.worker?.terminate();
     this.worker = null;
     pending.resolve(emptyResult(pending.fen));

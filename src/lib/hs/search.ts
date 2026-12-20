@@ -1,4 +1,4 @@
-// HS Engine search: iterative deepening alpha-beta with aspiration windows,
+// Horizon search: iterative deepening alpha-beta with aspiration windows,
 // principal variation search, quiescence, a shared transposition table,
 // null-move pruning, late move reductions, static exchange evaluation and
 // MultiPV.
@@ -430,6 +430,8 @@ export class HsSearch {
     this.counter.fill(0);
     this.moveStack.fill(0);
     this.evalStack.fill(0);
+    // Static evaluation of the root, used by the improving heuristic at ply 2.
+    this.evalStack[0] = evaluate(this.board);
     if (options.fresh) this.tt.clear();
     else this.tt.nextGeneration();
 
@@ -807,6 +809,8 @@ export class HsSearch {
     ) {
       const extra = Math.max(0, Math.min(3, Math.floor((staticEval - beta) / 200)));
       const reduction = Math.min(depth - 2, 3 + (depth >> 2) + extra);
+      // The child must not see the move from the parent line as its "previous move".
+      this.moveStack[ply] = 0;
       board.makeNull();
       const score = -this.negamax(depth - 1 - reduction, -beta, -beta + 1, ply + 1, false);
       board.unmakeNull();

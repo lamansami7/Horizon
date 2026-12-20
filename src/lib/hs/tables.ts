@@ -1,4 +1,4 @@
-// Shared material and piece-square tables for HS Engine.
+// Shared material and piece-square tables for Horizon.
 //
 // Kept in its own module so the board (which updates the incremental
 // material/PST totals on every move) and the evaluator can both use them

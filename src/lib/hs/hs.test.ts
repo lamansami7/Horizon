@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Board, START_FEN, moveToUci } from "./board";
-import { evaluate, evaluateClassical } from "./eval";
+import { evaluate, evaluateClassical, KING_ZONE_HI, KING_ZONE_LO } from "./eval";
 import {
   decodeNnueModel,
   getNnueModel,
@@ -25,7 +25,7 @@ function perft(board: Board, depth: number): number {
   return nodes;
 }
 
-describe("HS Engine board and move generation", () => {
+describe("Horizon board and move generation", () => {
   it("matches perft on the starting position", () => {
     const board = new Board(START_FEN);
     expect(perft(board, 1)).toBe(20);
@@ -162,7 +162,7 @@ describe("HS Engine board and move generation", () => {
   });
 });
 
-describe("HS Engine evaluation", () => {
+describe("Horizon evaluation", () => {
   it("is near zero at the start and rewards a free queen", () => {
     const start = new Board(START_FEN);
     expect(Math.abs(evaluateClassical(start))).toBeLessThanOrEqual(30);
@@ -178,9 +178,48 @@ describe("HS Engine evaluation", () => {
     expect(evaluateClassical(w)).toBeGreaterThan(0);
     expect(evaluateClassical(b)).toBeLessThan(0);
   });
+
+  it("includes all eight neighbours in every king zone", () => {
+    for (let sq = 0; sq < 64; sq++) {
+      const f = sq & 7;
+      const r = sq >> 3;
+      for (let df = -1; df <= 1; df++) {
+        for (let dr = -1; dr <= 1; dr++) {
+          const nf = f + df;
+          const nr = r + dr;
+          if (nf < 0 || nf > 7 || nr < 0 || nr > 7) continue;
+          const target = nr * 8 + nf;
+          const bitLo = target < 32 ? 1 << target : 0;
+          const bitHi = target >= 32 ? 1 << (target - 32) : 0;
+          expect(((KING_ZONE_LO[sq]! & bitLo) | (KING_ZONE_HI[sq]! & bitHi)) !== 0).toBe(true);
+        }
+      }
+      // The zone has no squares outside the king's 3x3 box.
+      let count = 0;
+      for (let d = 0; d < 64; d++) {
+        const bitLo = d < 32 ? 1 << d : 0;
+        const bitHi = d >= 32 ? 1 << (d - 32) : 0;
+        if (((KING_ZONE_LO[sq]! & bitLo) | (KING_ZONE_HI[sq]! & bitHi)) !== 0) count++;
+      }
+      const width = f === 0 || f === 7 ? 2 : 3;
+      const height = r === 0 || r === 7 ? 2 : 3;
+      expect(count).toBe(width * height);
+    }
+  });
+
+  it("rewards attacking the enemy king and penalises an unsafe own king", () => {
+    // Each position scores well for the side that attacks the enemy king, for both colours.
+    // Black's queen, knight and bishop swarm the white king on e2.
+    const attack = new Board("r3k2r/1p3pp1/p7/7p/2P1nBbP/P1q2N2/4KbP1/2RQ1B1R b kq - 3 22");
+    expect(evaluateClassical(attack)).toBeGreaterThan(380);
+    // The same position with colours reversed: White's queen, knight and bishop attack
+    // the black king on e2. With the old inverted sign this scored 329.
+    const mirror = new Board("R3K2R/1P3PP1/P7/7P/2p1NbBp/p1Q2n2/4kBp1/2rq1b1r w kq - 3 22");
+    expect(evaluateClassical(mirror)).toBeGreaterThan(380);
+  });
 });
 
-describe("HS Engine NNUE subsystem", () => {
+describe("Horizon NNUE subsystem", () => {
   it("loads the bundled model and rejects corrupted variants", () => {
     const model = getNnueModel();
     expect(model).not.toBeNull();
@@ -318,7 +357,7 @@ describe("HS Engine NNUE subsystem", () => {
   });
 });
 
-describe("HS Engine search", () => {
+describe("Horizon search", () => {
   it("finds a mate in one", () => {
     const result = searchPosition("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1", {
       movetime: 1000,
@@ -366,6 +405,62 @@ describe("HS Engine search", () => {
     );
   });
 
+  it("finds mate in one tactics (queen check and back-rank rook)", () => {
+    const scholar = searchPosition("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4", {
+      movetime: 1000,
+      depth: 4,
+      multipv: 1,
+      fresh: true,
+    });
+    expect(scholar.bestMove).toBe("h5f7");
+    expect(scholar.candidates[0]?.mate).toBe(1);
+    const rook = searchPosition("6k1/5ppp/8/8/8/8/5PPP/4R1K1 w - - 0 1", {
+      movetime: 1000,
+      depth: 4,
+      multipv: 1,
+      fresh: true,
+    });
+    expect(rook.bestMove).toBe("e1e8");
+    expect(rook.candidates[0]?.mate).toBe(1);
+  });
+
+  it("finds a knight fork that wins a rook", () => {
+    const result = searchPosition("r3k3/8/8/1N6/8/8/7P/4K3 w - - 0 1", {
+      movetime: 1000,
+      depth: 6,
+      multipv: 1,
+      fresh: true,
+    });
+    expect(result.bestMove).toBe("b5c7");
+    expect(result.candidates[0]?.scoreCp ?? 0).toBeGreaterThan(100);
+  });
+
+  it("promotes and plays basic endgames", () => {
+    const promo = searchPosition("8/P6k/8/8/8/8/8/7K w - - 0 1", {
+      movetime: 1000,
+      depth: 6,
+      multipv: 1,
+      fresh: true,
+    });
+    expect(promo.bestMove).toBe("a7a8q");
+    const pawnEndgame = searchPosition("4k3/8/4K3/4P3/8/8/8/8 w - - 0 1", {
+      movetime: 1000,
+      depth: 8,
+      multipv: 1,
+      fresh: true,
+    });
+    expect(pawnEndgame.candidates[0]?.scoreCp ?? 0).toBeGreaterThan(200);
+    expect(["e6f6", "e6d6", "e6e7", "e5e6"]).toContain(pawnEndgame.bestMove);
+    const rookEndgame = searchPosition("7k/8/5K2/8/8/8/8/6R1 w - - 0 1", {
+      movetime: 1500,
+      depth: 8,
+      multipv: 1,
+      fresh: true,
+    });
+    expect(rookEndgame.candidates[0]?.mate ?? 0).toBeGreaterThan(0);
+    expect(["f6f7", "g1g7", "g1g8", "g1a1", "f6f6"]).toContain(rookEndgame.bestMove);
+  });
+
   it("keeps working when the shared table already holds earlier searches", () => {
     const fen = "6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1";
     const first = searchPosition(fen, { movetime: 600, depth: 6, multipv: 1, fresh: true });
@@ -398,7 +493,7 @@ describe("HS Engine search", () => {
   });
 });
 
-describe("HS Engine Web Worker protocol", () => {
+describe("Horizon Web Worker protocol", () => {
   it("answers ping and search messages with the expected replies", async () => {
     const posted: { id: number; type: string; result?: { bestMove: string; candidates: unknown[] } }[] = [];
     const fakeScope: Record<string, unknown> = { postMessage: (msg: (typeof posted)[number]) => posted.push(msg) };
@@ -426,7 +521,7 @@ describe("HS Engine Web Worker protocol", () => {
   });
 });
 
-describe("HS Engine static exchange evaluation", () => {
+describe("Horizon static exchange evaluation", () => {
   function captureScore(fen: string, uci: string): { score: number; unchanged: boolean } {
     const board = new Board(fen);
     const move = board.legalMoves().find((m) => moveToUci(m) === uci);

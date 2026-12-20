@@ -1,4 +1,4 @@
-// Evaluation for HS Engine.
+// Evaluation for Horizon.
 //
 // Tapered evaluation built on the incremental material + piece-square totals
 // that the board keeps up to date on every move. On top of that this module
@@ -74,11 +74,12 @@ const SHIELD2_W_HI = new Int32Array(64);
 const SHIELD2_B_LO = new Int32Array(64);
 const SHIELD2_B_HI = new Int32Array(64);
 const SHIELD_FILES = new Int32Array(64);
-// King zone: the king square and its neighbours.
-const KING_ZONE_LO = new Int32Array(64);
-const KING_ZONE_HI = new Int32Array(64);
+// King zone: the king square and its eight neighbours (exported for tests).
+export const KING_ZONE_LO = new Int32Array(64);
+export const KING_ZONE_HI = new Int32Array(64);
 
-const KING_DX = [0, 1, 1, 1, 0, -1, -1, -1, 0] as const;
+// Offsets for the nine king-zone squares: centre, E, NE, N, NW, W, SW, S, SE.
+const KING_DX = [0, 1, 1, 0, -1, -1, -1, 0, 1] as const;
 const KING_DY = [0, 0, 1, 1, 1, 0, -1, -1, -1] as const;
 
 for (let sq = 0; sq < 64; sq++) {
@@ -530,8 +531,9 @@ export function evaluateClassical(board: Board): number {
       );
       mg -= 9 * c1 + 5 * c2 - 8 * (files - near);
     }
-    mg += kingDanger(attB);
-    mg -= kingDanger(attW);
+    // attW is White's attack on Black's king, attB is Black's attack on White's king.
+    mg += kingDanger(attW);
+    mg -= kingDanger(attB);
   }
 
   // Side to move gets a small initiative bonus.

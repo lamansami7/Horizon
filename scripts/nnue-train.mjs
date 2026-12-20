@@ -1,4 +1,4 @@
-// Reproducible NNUE trainer for HS Engine (original code, run with Bun).
+// Reproducible NNUE trainer for Horizon (original code, run with Bun).
 //
 // Pipeline steps in one command:
 //   1. load JSONL records {fen, cp[, game, ply]}, clean invalid/outlier rows

@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "hs-engine",
+      "name": "horizon",
       "devDependencies": {
         "@types/node": "^22.16.5",
         "chess.js": "^1.4.0",

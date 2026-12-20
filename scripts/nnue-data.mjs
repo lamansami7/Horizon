@@ -1,4 +1,4 @@
-// Reproducible data generation for HS Engine's NNUE pipeline.
+// Reproducible data generation for the Horizon NNUE pipeline.
 //
 // Modes:
 //   distill  : positions from self-play games labelled with the classical

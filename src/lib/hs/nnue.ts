@@ -1,4 +1,4 @@
-// Original NNUE-style neural evaluation for HS Engine.
+// Original NNUE-style neural evaluation for Horizon.
 //
 // Design (see AGENTS.md for the measured background):
 //   * 768 piece-square input features per perspective: 6 piece types x 2

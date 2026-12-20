@@ -1,4 +1,4 @@
-// HS Engine smoke benchmark: tactics, search sanity and raw speed in Node.
+// Horizon smoke benchmark: tactics, search sanity and raw speed in Node.
 //
 //   bun scripts/benchmark-engine.mjs
 //
@@ -58,5 +58,5 @@ function check(name, pass, detail) {
   );
 }
 
-console.log(failures ? `\n${failures} check(s) failed` : "\nAll HS Engine checks passed");
+console.log(failures ? `\n${failures} check(s) failed` : "\nAll Horizon checks passed");
 process.exit(failures ? 1 : 0);

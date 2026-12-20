@@ -1,4 +1,4 @@
-// HS Engine board representation and legal move generator.
+// Horizon board representation and legal move generator.
 //
 // A compact bitboard board written from scratch for this project. Each 64-bit
 // bitboard is held as two 32-bit words (squares 0..31 in `lo`, 32..63 in `hi`)

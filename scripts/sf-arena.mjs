@@ -1,4 +1,4 @@
-// Dev-only rating harness (not shipped): raw HS Engine vs Stockfish 19 with
+// Dev-only rating harness (not shipped): raw Horizon vs Stockfish 19 with
 // UCI_LimitStrength / UCI_Elo, or full strength with SF_UNLIMITED=1. Both
 // engines get the same fixed time per move. Stockfish stays in .anchors/ and
 // is never committed.
@@ -120,7 +120,7 @@ let hsNodesSum = 0;
 let hsMoves = 0;
 
 async function playGame(gameIndex) {
-  // Each opening is played twice, once with each colour for HS.
+  // Each opening is played twice, once with each colour for Horizon.
   const hsColor = gameIndex % 2 === 0 ? "w" : "b";
   const opening = OPENINGS[Math.floor(gameIndex / 2) % OPENINGS.length];
   const game = new Chess();
