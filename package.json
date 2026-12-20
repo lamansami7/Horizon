@@ -1,0 +1,20 @@
+{
+  "name": "hs-engine",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "HS Engine: an original chess engine written from scratch. The goal is to beat full-strength Stockfish.",
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "benchmark": "bun scripts/benchmark-engine.mjs",
+    "match": "bun scripts/sf-arena.mjs",
+    "ab": "bun scripts/ab-arena.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.16.5",
+    "chess.js": "^1.4.0",
+    "typescript": "^5.8.3",
+    "vitest": "^4.1.10"
+  }
+}
