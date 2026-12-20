@@ -1,8 +1,8 @@
 // Browser wrapper around HS Engine, the chess engine written for this project.
 //
 // The engine runs in a Web Worker and is written from scratch for this project.
-// Move choice (rating, style, human model) happens in
-// ./humanizer.ts on top of these candidates.
+// Move choice happens in the caller on top of these candidates. The engine
+// itself plays for maximum strength only and has no human-like move layer.
 
 export type Candidate = {
   /** UCI move, e.g. "e2e4" or "e7e8q". */
