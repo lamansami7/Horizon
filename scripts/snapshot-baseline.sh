@@ -3,5 +3,7 @@
 set -e
 cd "$(dirname "$0")/.."
 mkdir -p .anchors/hs-baseline
-cp src/lib/hs/board.ts src/lib/hs/eval.ts src/lib/hs/search.ts .anchors/hs-baseline/
+rm -f .anchors/hs-baseline/*.ts
+cp src/lib/hs/*.ts .anchors/hs-baseline/
+rm -f .anchors/hs-baseline/hs.test.ts .anchors/hs-baseline/worker.ts
 echo "Saved baseline in .anchors/hs-baseline/"

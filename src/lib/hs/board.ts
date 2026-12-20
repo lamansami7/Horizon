@@ -1,8 +1,15 @@
 // HS Engine board representation and legal move generator.
 //
-// A compact 0x88 board written for this project. The engine keeps its own
-// position, Zobrist keys and undo history so the search does not depend on an
-// external chess engine.
+// A compact bitboard board written from scratch for this project. Each 64-bit
+// bitboard is held as two 32-bit words (squares 0..31 in `lo`, 32..63 in `hi`)
+// because JavaScript bitwise operators work on 32-bit integers. The engine
+// keeps its own position, Zobrist keys, undo history and incremental
+// material/piece-square totals so the search does not depend on any external
+// chess engine.
+//
+// Squares: 0 = a1, 7 = h1, 56 = a8, 63 = h8.
+
+import { EG_TABLE, MG_TABLE, PHASE_W } from "./tables";
 
 export const WHITE = 0;
 export const BLACK = 1;
@@ -31,49 +38,91 @@ export const PIECE_VALUE = [0, 100, 320, 330, 500, 900, 0] as const;
 export const PIECE_CHAR = ["", "p", "n", "b", "r", "q", "k"] as const;
 
 export function encodeMove(from: number, to: number, promo = 0, flags = 0): number {
-  return (from & 0x7f) | ((to & 0x7f) << 8) | ((promo & 7) << 16) | ((flags & 31) << 19);
+  return (from & 0x3f) | ((to & 0x3f) << 6) | ((promo & 7) << 12) | ((flags & 31) << 15);
 }
-export const moveFrom = (move: number): number => move & 0x7f;
-export const moveTo = (move: number): number => (move >>> 8) & 0x7f;
-export const movePromo = (move: number): number => (move >>> 16) & 7;
-export const moveFlags = (move: number): number => (move >>> 19) & 31;
+export const moveFrom = (move: number): number => move & 0x3f;
+export const moveTo = (move: number): number => (move >>> 6) & 0x3f;
+export const movePromo = (move: number): number => (move >>> 12) & 7;
+export const moveFlags = (move: number): number => (move >>> 15) & 31;
 
-export const SQUARE_NAMES: string[] = Array.from({ length: 128 }, () => "");
-for (let r = 0; r < 8; r++) {
-  for (let f = 0; f < 8; f++) {
-    SQUARE_NAMES[r * 16 + f] = "abcdefgh"[f]! + String(r + 1);
-  }
-}
+export const SQUARE_NAMES: string[] = Array.from({ length: 64 }, (_, i) => "abcdefgh"[i & 7]! + String((i >> 3) + 1));
 
 export function parseSquare(name: string): number {
   if (name.length !== 2) return -1;
   const file = name.charCodeAt(0) - 97;
   const rank = name.charCodeAt(1) - 49;
   if (file < 0 || file > 7 || rank < 0 || rank > 7) return -1;
-  return rank * 16 + file;
+  return rank * 8 + file;
 }
 
 export function moveToUci(move: number): string {
   const promo = movePromo(move);
-  return (
-    SQUARE_NAMES[moveFrom(move)]! +
-    SQUARE_NAMES[moveTo(move)]! +
-    (promo ? PIECE_CHAR[promo] : "")
-  );
+  return SQUARE_NAMES[moveFrom(move)]! + SQUARE_NAMES[moveTo(move)]! + (promo ? PIECE_CHAR[promo] : "");
 }
 
-const KNIGHT_OFFSETS = [33, 31, 18, 14, -33, -31, -18, -14] as const;
-const KING_OFFSETS = [17, 16, 15, 1, -17, -16, -15, -1] as const;
-const BISHOP_DIRS = [17, 15, -17, -15] as const;
-const ROOK_DIRS = [16, -16, 1, -1] as const;
-const QUEEN_DIRS = [17, 15, -17, -15, 16, -16, 1, -1] as const;
-const PROMO_TYPES = [QUEEN, ROOK, BISHOP, KNIGHT] as const;
+/* -------------------------------------------------------------------------- */
+/*                            Precomputed tables                              */
+/* -------------------------------------------------------------------------- */
 
-const CASTLE_CLEAR = new Uint8Array(128);
+function setBit(lo: Int32Array, hi: Int32Array, idx: number, sq: number): void {
+  if (sq < 32) lo[idx]! |= 1 << sq;
+  else hi[idx]! |= 1 << (sq - 32);
+}
+
+const KNIGHT_STEPS = [1, 2, 2, 1, 2, -1, 1, -2, -1, -2, -2, -1, -2, 1, -1, 2] as const;
+const KING_STEPS = [0, 1, 1, 1, 1, 0, 1, -1, 0, -1, -1, -1, -1, 0, -1, 1] as const;
+
+export const KNIGHT_ATT_LO = new Int32Array(64);
+export const KNIGHT_ATT_HI = new Int32Array(64);
+export const KING_ATT_LO = new Int32Array(64);
+export const KING_ATT_HI = new Int32Array(64);
+// Indexed by color * 64 + square: squares attacked by a pawn of that color.
+export const PAWN_ATT_LO = new Int32Array(128);
+export const PAWN_ATT_HI = new Int32Array(128);
+// Rays indexed by direction * 64 + square.
+// Directions: 0 N, 1 E, 2 NE, 3 NW (positive), 4 S, 5 W, 6 SE, 7 SW (negative).
+export const RAY_LO = new Int32Array(512);
+export const RAY_HI = new Int32Array(512);
+
+const DIR_DF = [0, 1, 1, -1, 0, -1, 1, -1] as const;
+const DIR_DR = [1, 0, 1, 1, -1, 0, -1, -1] as const;
+
+for (let sq = 0; sq < 64; sq++) {
+  const f = sq & 7;
+  const r = sq >> 3;
+  for (let i = 0; i < 8; i++) {
+    const nf = f + KNIGHT_STEPS[i * 2]!;
+    const nr = r + KNIGHT_STEPS[i * 2 + 1]!;
+    if (nf >= 0 && nf < 8 && nr >= 0 && nr < 8) setBit(KNIGHT_ATT_LO, KNIGHT_ATT_HI, sq, nr * 8 + nf);
+    const kf = f + KING_STEPS[i * 2]!;
+    const kr = r + KING_STEPS[i * 2 + 1]!;
+    if (kf >= 0 && kf < 8 && kr >= 0 && kr < 8) setBit(KING_ATT_LO, KING_ATT_HI, sq, kr * 8 + kf);
+  }
+  if (r < 7) {
+    if (f > 0) setBit(PAWN_ATT_LO, PAWN_ATT_HI, sq, sq + 7);
+    if (f < 7) setBit(PAWN_ATT_LO, PAWN_ATT_HI, sq, sq + 9);
+  }
+  if (r > 0) {
+    if (f > 0) setBit(PAWN_ATT_LO, PAWN_ATT_HI, 64 + sq, sq - 9);
+    if (f < 7) setBit(PAWN_ATT_LO, PAWN_ATT_HI, 64 + sq, sq - 7);
+  }
+  for (let d = 0; d < 8; d++) {
+    let cf = f + DIR_DF[d]!;
+    let cr = r + DIR_DR[d]!;
+    while (cf >= 0 && cf < 8 && cr >= 0 && cr < 8) {
+      setBit(RAY_LO, RAY_HI, (d << 6) | sq, cr * 8 + cf);
+      cf += DIR_DF[d]!;
+      cr += DIR_DR[d]!;
+    }
+  }
+}
+
+// Castling rights cleared when a piece moves from or is captured on a square.
+const CASTLE_CLEAR = new Uint8Array(64);
 CASTLE_CLEAR[0] = 2; // a1 -> white queenside
 CASTLE_CLEAR[7] = 1; // h1 -> white kingside
-CASTLE_CLEAR[112] = 8; // a8 -> black queenside
-CASTLE_CLEAR[119] = 4; // h8 -> black kingside
+CASTLE_CLEAR[56] = 8; // a8 -> black queenside
+CASTLE_CLEAR[63] = 4; // h8 -> black kingside
 
 // Deterministic 32-bit Zobrist tables (two independent keys for verification).
 function makeRng(seed: number): () => number {
@@ -88,28 +137,28 @@ function makeRng(seed: number): () => number {
 
 const rngA = makeRng(0x1a2b3c4d);
 const rngB = makeRng(0x5e6f7a8b);
-const Z_PIECE_LO = Array.from({ length: 16 }, () => new Uint32Array(128));
-const Z_PIECE_HI = Array.from({ length: 16 }, () => new Uint32Array(128));
+const Z_PIECE_LO = Array.from({ length: 16 }, () => new Int32Array(64));
+const Z_PIECE_HI = Array.from({ length: 16 }, () => new Int32Array(64));
 for (let p = 1; p < 16; p++) {
-  for (let sq = 0; sq < 128; sq++) {
-    Z_PIECE_LO[p]![sq] = rngA();
-    Z_PIECE_HI[p]![sq] = rngB();
+  for (let sq = 0; sq < 64; sq++) {
+    Z_PIECE_LO[p]![sq] = rngA() | 0;
+    Z_PIECE_HI[p]![sq] = rngB() | 0;
   }
 }
-const Z_CASTLE_LO = new Uint32Array(16);
-const Z_CASTLE_HI = new Uint32Array(16);
+const Z_CASTLE_LO = new Int32Array(16);
+const Z_CASTLE_HI = new Int32Array(16);
 for (let i = 0; i < 16; i++) {
-  Z_CASTLE_LO[i] = rngA();
-  Z_CASTLE_HI[i] = rngB();
+  Z_CASTLE_LO[i] = rngA() | 0;
+  Z_CASTLE_HI[i] = rngB() | 0;
 }
-const Z_EP_LO = new Uint32Array(128);
-const Z_EP_HI = new Uint32Array(128);
-for (let i = 0; i < 128; i++) {
-  Z_EP_LO[i] = rngA();
-  Z_EP_HI[i] = rngB();
+const Z_EP_LO = new Int32Array(64);
+const Z_EP_HI = new Int32Array(64);
+for (let i = 0; i < 64; i++) {
+  Z_EP_LO[i] = rngA() | 0;
+  Z_EP_HI[i] = rngB() | 0;
 }
-const Z_SIDE_LO = rngA();
-const Z_SIDE_HI = rngB();
+const Z_SIDE_LO = rngA() | 0;
+const Z_SIDE_HI = rngB() | 0;
 
 const MAX_HISTORY = 2048;
 const MAX_PLY = 128;
@@ -117,7 +166,17 @@ const MAX_PLY = 128;
 export type HistorySeed = { initialFen: string; moves: string[] };
 
 export class Board {
-  readonly board = new Int8Array(128);
+  /** Mailbox: piece code at each square, 0 if empty. */
+  readonly board = new Int8Array(64);
+  /** Piece bitboards indexed by piece code (1..6 white, 9..14 black). */
+  readonly bbLo = new Int32Array(16);
+  readonly bbHi = new Int32Array(16);
+  /** Occupancy per color and for both colors. */
+  readonly occLo = new Int32Array(2);
+  readonly occHi = new Int32Array(2);
+  allLo = 0;
+  allHi = 0;
+
   side = WHITE;
   castling = 15;
   ep = -1;
@@ -126,25 +185,34 @@ export class Board {
   readonly kings = new Int32Array(2);
   hashLo = 0;
   hashHi = 0;
+  /** Incremental material + piece-square totals, white minus black. */
+  mgPsq = 0;
+  egPsq = 0;
+  phase = 0;
+
+  /** Scratch output for bishop/rook/queen attack helpers. */
+  tmpLo = 0;
+  tmpHi = 0;
 
   /** Number of moves/positions loaded and played so far. */
   histPly = 0;
-  readonly repLo = new Uint32Array(MAX_HISTORY);
-  readonly repHi = new Uint32Array(MAX_HISTORY);
+  readonly repLo = new Int32Array(MAX_HISTORY);
+  readonly repHi = new Int32Array(MAX_HISTORY);
   private readonly undoMove = new Int32Array(MAX_HISTORY);
   private readonly undoCaptured = new Int8Array(MAX_HISTORY);
   private readonly undoCastling = new Int8Array(MAX_HISTORY);
   private readonly undoEp = new Int16Array(MAX_HISTORY);
   private readonly undoHalfmove = new Int16Array(MAX_HISTORY);
   private readonly undoFullmove = new Int32Array(MAX_HISTORY);
-  private readonly undoKingW = new Int32Array(MAX_HISTORY);
-  private readonly undoKingB = new Int32Array(MAX_HISTORY);
-  private readonly undoHashLo = new Uint32Array(MAX_HISTORY);
-  private readonly undoHashHi = new Uint32Array(MAX_HISTORY);
+  private readonly undoHashLo = new Int32Array(MAX_HISTORY);
+  private readonly undoHashHi = new Int32Array(MAX_HISTORY);
+  private readonly undoMg = new Int32Array(MAX_HISTORY);
+  private readonly undoEg = new Int32Array(MAX_HISTORY);
+  private readonly undoPhase = new Int32Array(MAX_HISTORY);
 
   private nullDepth = 0;
-  private readonly nullHashLo = new Uint32Array(MAX_PLY);
-  private readonly nullHashHi = new Uint32Array(MAX_PLY);
+  private readonly nullHashLo = new Int32Array(MAX_PLY);
+  private readonly nullHashHi = new Int32Array(MAX_PLY);
   private readonly nullEp = new Int16Array(MAX_PLY);
   private readonly nullHalfmove = new Int16Array(MAX_PLY);
   private readonly nullSide = new Uint8Array(MAX_PLY);
@@ -155,6 +223,15 @@ export class Board {
 
   loadFen(fen: string): void {
     this.board.fill(EMPTY);
+    this.bbLo.fill(0);
+    this.bbHi.fill(0);
+    this.occLo.fill(0);
+    this.occHi.fill(0);
+    this.allLo = 0;
+    this.allHi = 0;
+    this.mgPsq = 0;
+    this.egPsq = 0;
+    this.phase = 0;
     const parts = fen.trim().split(/\s+/);
     const ranks = (parts[0] ?? "").split("/");
     if (ranks.length !== 8) throw new Error("Invalid FEN");
@@ -170,8 +247,10 @@ export class Board {
         const type = "pnbrqk".indexOf(lower) + 1;
         if (type < 1 || file > 7) throw new Error("Invalid FEN");
         const color = ch === lower ? BLACK : WHITE;
-        const sq = rank * 16 + file;
-        this.board[sq] = pieceOf(color, type);
+        const sq = rank * 8 + file;
+        const piece = pieceOf(color, type);
+        this.board[sq] = piece;
+        this.placePiece(piece, sq);
         if (type === KING) this.kings[color] = sq;
         file++;
       }
@@ -192,6 +271,35 @@ export class Board {
     this.repLo[0] = this.hashLo;
     this.repHi[0] = this.hashHi;
     this.nullDepth = 0;
+  }
+
+  /** Toggle a piece on a square in every bitboard. */
+  private togglePiece(piece: number, sq: number): void {
+    const color = piece >> 3;
+    const bitLo = sq < 32 ? 1 << sq : 0;
+    const bitHi = sq >= 32 ? 1 << (sq - 32) : 0;
+    this.bbLo[piece]! ^= bitLo;
+    this.bbHi[piece]! ^= bitHi;
+    this.occLo[color]! ^= bitLo;
+    this.occHi[color]! ^= bitHi;
+    this.allLo ^= bitLo;
+    this.allHi ^= bitHi;
+  }
+
+  /** Put a piece on an empty square (bitboards and incremental totals). */
+  private placePiece(piece: number, sq: number): void {
+    this.togglePiece(piece, sq);
+    this.mgPsq += MG_TABLE[piece]![sq]!;
+    this.egPsq += EG_TABLE[piece]![sq]!;
+    this.phase += PHASE_W[piece & 7]!;
+  }
+
+  /** Remove a piece from a square (bitboards and incremental totals). */
+  private removePiece(piece: number, sq: number): void {
+    this.togglePiece(piece, sq);
+    this.mgPsq -= MG_TABLE[piece]![sq]!;
+    this.egPsq -= EG_TABLE[piece]![sq]!;
+    this.phase -= PHASE_W[piece & 7]!;
   }
 
   /** Load the current position and seed repetition history from the game. */
@@ -226,7 +334,7 @@ export class Board {
   computeHash(): void {
     let lo = 0;
     let hi = 0;
-    for (let sq = 0; sq < 128; sq++) {
+    for (let sq = 0; sq < 64; sq++) {
       const p = this.board[sq]!;
       if (p) {
         lo ^= Z_PIECE_LO[p]![sq]!;
@@ -243,8 +351,8 @@ export class Board {
       lo ^= Z_EP_LO[this.ep]!;
       hi ^= Z_EP_HI[this.ep]!;
     }
-    this.hashLo = lo >>> 0;
-    this.hashHi = hi >>> 0;
+    this.hashLo = lo | 0;
+    this.hashHi = hi | 0;
   }
 
   fen(): string {
@@ -253,7 +361,7 @@ export class Board {
       let row = "";
       let empty = 0;
       for (let file = 0; file < 8; file++) {
-        const p = this.board[rank * 16 + file]!;
+        const p = this.board[rank * 8 + file]!;
         if (!p) {
           empty++;
           continue;
@@ -278,66 +386,57 @@ export class Board {
     } ${this.halfmove} ${this.fullmove}`;
   }
 
+  private rayHits(sq: number, d: number, tgtLo: number, tgtHi: number): boolean {
+    const idx = (d << 6) | sq;
+    let rL = RAY_LO[idx]!;
+    let rH = RAY_HI[idx]!;
+    const bl = rL & this.allLo;
+    const bh = rH & this.allHi;
+    if ((bl | bh) !== 0) {
+      let bsq: number;
+      if (d < 4) bsq = bl !== 0 ? 31 - Math.clz32(bl & -bl) : 63 - Math.clz32(bh & -bh);
+      else bsq = bh !== 0 ? 63 - Math.clz32(bh) : 31 - Math.clz32(bl);
+      const bi = (d << 6) | bsq;
+      rL ^= RAY_LO[bi]!;
+      rH ^= RAY_HI[bi]!;
+    }
+    return ((rL & tgtLo) | (rH & tgtHi)) !== 0;
+  }
+
   /** True when `sq` is attacked by any piece of color `by`. */
   isSquareAttacked(sq: number, by: number): boolean {
-    const b = this.board;
-    // Pawns
-    if (by === WHITE) {
-      const p1 = sq - 17;
-      const p2 = sq - 15;
-      if ((p1 & 0x88) === 0 && p1 >= 0 && b[p1] === pieceOf(WHITE, PAWN)) return true;
-      if ((p2 & 0x88) === 0 && p2 >= 0 && b[p2] === pieceOf(WHITE, PAWN)) return true;
-    } else {
-      const p1 = sq + 17;
-      const p2 = sq + 15;
-      if ((p1 & 0x88) === 0 && p1 < 128 && b[p1] === pieceOf(BLACK, PAWN)) return true;
-      if ((p2 & 0x88) === 0 && p2 < 128 && b[p2] === pieceOf(BLACK, PAWN)) return true;
-    }
-    // Knights
+    const bLo = this.bbLo;
+    const bHi = this.bbHi;
+    const pawn = pieceOf(by, PAWN);
+    const pi = ((by ^ 1) << 6) | sq;
+    if (((PAWN_ATT_LO[pi]! & bLo[pawn]!) | (PAWN_ATT_HI[pi]! & bHi[pawn]!)) !== 0) return true;
     const knight = pieceOf(by, KNIGHT);
-    for (let i = 0; i < 8; i++) {
-      const from = sq + KNIGHT_OFFSETS[i]!;
-      if ((from & 0x88) === 0 && from >= 0 && from < 128 && b[from] === knight) return true;
-    }
-    // King
+    if (((KNIGHT_ATT_LO[sq]! & bLo[knight]!) | (KNIGHT_ATT_HI[sq]! & bHi[knight]!)) !== 0) return true;
     const king = pieceOf(by, KING);
-    for (let i = 0; i < 8; i++) {
-      const from = sq + KING_OFFSETS[i]!;
-      if ((from & 0x88) === 0 && from >= 0 && from < 128 && b[from] === king) return true;
-    }
-    // Diagonal sliders (bishop / queen)
-    const bishop = pieceOf(by, BISHOP);
+    if (((KING_ATT_LO[sq]! & bLo[king]!) | (KING_ATT_HI[sq]! & bHi[king]!)) !== 0) return true;
     const queen = pieceOf(by, QUEEN);
-    for (let i = 0; i < 4; i++) {
-      const dir = BISHOP_DIRS[i]!;
-      let from = sq + dir;
-      while ((from & 0x88) === 0 && from >= 0 && from < 128) {
-        const p = b[from]!;
-        if (p) {
-          if (colorOf(p) === by) {
-            const t = typeOf(p);
-            if (t === BISHOP || t === QUEEN) return true;
-          }
-          break;
-        }
-        from += dir;
+    const diagLo = bLo[pieceOf(by, BISHOP)]! | bLo[queen]!;
+    const diagHi = bHi[pieceOf(by, BISHOP)]! | bHi[queen]!;
+    if ((diagLo | diagHi) !== 0) {
+      if (
+        this.rayHits(sq, 2, diagLo, diagHi) ||
+        this.rayHits(sq, 3, diagLo, diagHi) ||
+        this.rayHits(sq, 6, diagLo, diagHi) ||
+        this.rayHits(sq, 7, diagLo, diagHi)
+      ) {
+        return true;
       }
     }
-    // Orthogonal sliders (rook / queen)
-    const rook = pieceOf(by, ROOK);
-    for (let i = 0; i < 4; i++) {
-      const dir = ROOK_DIRS[i]!;
-      let from = sq + dir;
-      while ((from & 0x88) === 0 && from >= 0 && from < 128) {
-        const p = b[from]!;
-        if (p) {
-          if (colorOf(p) === by) {
-            const t = typeOf(p);
-            if (t === ROOK || t === QUEEN) return true;
-          }
-          break;
-        }
-        from += dir;
+    const strLo = bLo[pieceOf(by, ROOK)]! | bLo[queen]!;
+    const strHi = bHi[pieceOf(by, ROOK)]! | bHi[queen]!;
+    if ((strLo | strHi) !== 0) {
+      if (
+        this.rayHits(sq, 0, strLo, strHi) ||
+        this.rayHits(sq, 1, strLo, strHi) ||
+        this.rayHits(sq, 4, strLo, strHi) ||
+        this.rayHits(sq, 5, strLo, strHi)
+      ) {
+        return true;
       }
     }
     return false;
@@ -347,11 +446,132 @@ export class Board {
     return this.isSquareAttacked(this.kings[color]!, color ^ 1);
   }
 
+  /** Set tmpLo/tmpHi to the attacks of a bishop/rook/queen at `sq`. */
+  bishopAttacks(sq: number): void {
+    const occLo = this.allLo;
+    const occHi = this.allHi;
+    let aLo = 0;
+    let aHi = 0;
+    // NE
+    let idx = 128 + sq;
+    let rL = RAY_LO[idx]!;
+    let rH = RAY_HI[idx]!;
+    let bl = rL & occLo;
+    let bh = rH & occHi;
+    if ((bl | bh) !== 0) {
+      const b = bl !== 0 ? 31 - Math.clz32(bl & -bl) : 63 - Math.clz32(bh & -bh);
+      rL ^= RAY_LO[128 + b]!;
+      rH ^= RAY_HI[128 + b]!;
+    }
+    aLo |= rL;
+    aHi |= rH;
+    // NW
+    idx = 192 + sq;
+    rL = RAY_LO[idx]!;
+    rH = RAY_HI[idx]!;
+    bl = rL & occLo;
+    bh = rH & occHi;
+    if ((bl | bh) !== 0) {
+      const b = bl !== 0 ? 31 - Math.clz32(bl & -bl) : 63 - Math.clz32(bh & -bh);
+      rL ^= RAY_LO[192 + b]!;
+      rH ^= RAY_HI[192 + b]!;
+    }
+    aLo |= rL;
+    aHi |= rH;
+    // SE
+    idx = 384 + sq;
+    rL = RAY_LO[idx]!;
+    rH = RAY_HI[idx]!;
+    bl = rL & occLo;
+    bh = rH & occHi;
+    if ((bl | bh) !== 0) {
+      const b = bh !== 0 ? 63 - Math.clz32(bh) : 31 - Math.clz32(bl);
+      rL ^= RAY_LO[384 + b]!;
+      rH ^= RAY_HI[384 + b]!;
+    }
+    aLo |= rL;
+    aHi |= rH;
+    // SW
+    idx = 448 + sq;
+    rL = RAY_LO[idx]!;
+    rH = RAY_HI[idx]!;
+    bl = rL & occLo;
+    bh = rH & occHi;
+    if ((bl | bh) !== 0) {
+      const b = bh !== 0 ? 63 - Math.clz32(bh) : 31 - Math.clz32(bl);
+      rL ^= RAY_LO[448 + b]!;
+      rH ^= RAY_HI[448 + b]!;
+    }
+    this.tmpLo = aLo | rL;
+    this.tmpHi = aHi | rH;
+  }
+
+  rookAttacks(sq: number): void {
+    const occLo = this.allLo;
+    const occHi = this.allHi;
+    let aLo = 0;
+    let aHi = 0;
+    // N
+    let idx = sq;
+    let rL = RAY_LO[idx]!;
+    let rH = RAY_HI[idx]!;
+    let bl = rL & occLo;
+    let bh = rH & occHi;
+    if ((bl | bh) !== 0) {
+      const b = bl !== 0 ? 31 - Math.clz32(bl & -bl) : 63 - Math.clz32(bh & -bh);
+      rL ^= RAY_LO[b]!;
+      rH ^= RAY_HI[b]!;
+    }
+    aLo |= rL;
+    aHi |= rH;
+    // E
+    idx = 64 + sq;
+    rL = RAY_LO[idx]!;
+    rH = RAY_HI[idx]!;
+    bl = rL & occLo;
+    bh = rH & occHi;
+    if ((bl | bh) !== 0) {
+      const b = bl !== 0 ? 31 - Math.clz32(bl & -bl) : 63 - Math.clz32(bh & -bh);
+      rL ^= RAY_LO[64 + b]!;
+      rH ^= RAY_HI[64 + b]!;
+    }
+    aLo |= rL;
+    aHi |= rH;
+    // S
+    idx = 256 + sq;
+    rL = RAY_LO[idx]!;
+    rH = RAY_HI[idx]!;
+    bl = rL & occLo;
+    bh = rH & occHi;
+    if ((bl | bh) !== 0) {
+      const b = bh !== 0 ? 63 - Math.clz32(bh) : 31 - Math.clz32(bl);
+      rL ^= RAY_LO[256 + b]!;
+      rH ^= RAY_HI[256 + b]!;
+    }
+    aLo |= rL;
+    aHi |= rH;
+    // W
+    idx = 320 + sq;
+    rL = RAY_LO[idx]!;
+    rH = RAY_HI[idx]!;
+    bl = rL & occLo;
+    bh = rH & occHi;
+    if ((bl | bh) !== 0) {
+      const b = bh !== 0 ? 63 - Math.clz32(bh) : 31 - Math.clz32(bl);
+      rL ^= RAY_LO[320 + b]!;
+      rH ^= RAY_HI[320 + b]!;
+    }
+    this.tmpLo = aLo | rL;
+    this.tmpHi = aHi | rH;
+  }
+
   /** Generate legal moves for the side to move. */
   legalMoves(): number[] {
-    const pseudo = this.generateMoves(false);
+    const buf = new Int32Array(256);
+    const n = this.genMoves(buf, 0, false);
     const legal: number[] = [];
-    for (const move of pseudo) {
+    for (let i = 0; i < n; i++) {
+      const move = buf[i]!;
       if (this.makeMove(move)) {
         this.unmakeMove();
         legal.push(move);
@@ -361,9 +581,10 @@ export class Board {
   }
 
   hasLegalMove(): boolean {
-    const pseudo = this.generateMoves(false);
-    for (const move of pseudo) {
-      if (this.makeMove(move)) {
+    const buf = new Int32Array(256);
+    const n = this.genMoves(buf, 0, false);
+    for (let i = 0; i < n; i++) {
+      if (this.makeMove(buf[i]!)) {
         this.unmakeMove();
         return true;
       }
@@ -373,167 +594,243 @@ export class Board {
 
   /** Generate pseudo-legal moves for the side to move. */
   generateMoves(capturesOnly: boolean): number[] {
+    const buf = new Int32Array(256);
+    const n = this.genMoves(buf, 0, capturesOnly);
     const moves: number[] = [];
-    const us = this.side;
-    const them = us ^ 1;
-    const b = this.board;
-    const pawnDir = us === WHITE ? 16 : -16;
-    const startRank = us === WHITE ? 1 : 6;
-    const promoRank = us === WHITE ? 7 : 0;
-
-    for (let sq = 0; sq < 128; sq++) {
-      if (sq & 0x88) {
-        sq += 7;
-        continue;
-      }
-      const piece = b[sq]!;
-      if (!piece || colorOf(piece) !== us) continue;
-      const type = typeOf(piece);
-      const rank = sq >> 4;
-      const file = sq & 7;
-
-      if (type === PAWN) {
-        const one = sq + pawnDir;
-        if (b[one] === EMPTY) {
-          if (one >> 4 === promoRank) {
-            for (const promo of PROMO_TYPES) {
-              moves.push(encodeMove(sq, one, promo, FLAG_PROMO));
-            }
-          } else if (!capturesOnly) {
-            moves.push(encodeMove(sq, one));
-            const two = sq + pawnDir * 2;
-            if (rank === startRank && b[two] === EMPTY) {
-              moves.push(encodeMove(sq, two, 0, FLAG_DOUBLE));
-            }
-          }
-        }
-        for (const df of [-1, 1]) {
-          const targetFile = file + df;
-          if (targetFile < 0 || targetFile > 7) continue;
-          const target = sq + pawnDir + df;
-          const victim = b[target]!;
-          if (victim && colorOf(victim) === them) {
-            if (target >> 4 === promoRank) {
-              for (const promo of PROMO_TYPES) {
-                moves.push(encodeMove(sq, target, promo, FLAG_CAPTURE | FLAG_PROMO));
-              }
-            } else {
-              moves.push(encodeMove(sq, target, 0, FLAG_CAPTURE));
-            }
-          } else if (!victim && target === this.ep) {
-            moves.push(encodeMove(sq, target, 0, FLAG_CAPTURE | FLAG_EP));
-          }
-        }
-        continue;
-      }
-
-      if (type === KNIGHT) {
-        for (let i = 0; i < 8; i++) {
-          const to = sq + KNIGHT_OFFSETS[i]!;
-          if (to & 0x88) continue;
-          const victim = b[to]!;
-          if (!victim) {
-            if (!capturesOnly) moves.push(encodeMove(sq, to));
-          } else if (colorOf(victim) === them) {
-            moves.push(encodeMove(sq, to, 0, FLAG_CAPTURE));
-          }
-        }
-        continue;
-      }
-
-      if (type === KING) {
-        for (let i = 0; i < 8; i++) {
-          const to = sq + KING_OFFSETS[i]!;
-          if (to & 0x88) continue;
-          const victim = b[to]!;
-          if (!victim) {
-            if (!capturesOnly) moves.push(encodeMove(sq, to));
-          } else if (colorOf(victim) === them) {
-            moves.push(encodeMove(sq, to, 0, FLAG_CAPTURE));
-          }
-        }
-        if (!capturesOnly) this.generateCastles(moves);
-        continue;
-      }
-
-      const dirs = type === BISHOP ? BISHOP_DIRS : type === ROOK ? ROOK_DIRS : QUEEN_DIRS;
-      for (let i = 0; i < dirs.length; i++) {
-        const dir = dirs[i]!;
-        let to = sq + dir;
-        while ((to & 0x88) === 0) {
-          const victim = b[to]!;
-          if (!victim) {
-            if (!capturesOnly) moves.push(encodeMove(sq, to));
-          } else {
-            if (colorOf(victim) === them) moves.push(encodeMove(sq, to, 0, FLAG_CAPTURE));
-            break;
-          }
-          to += dir;
-        }
-      }
-    }
+    for (let i = 0; i < n; i++) moves.push(buf[i]!);
     return moves;
   }
 
-  private generateCastles(moves: number[]): void {
+  /**
+   * Write pseudo-legal moves into `out` at `offset`. Returns the move count.
+   * Hot path for the search: no allocations.
+   */
+  genMoves(out: Int32Array, offset: number, capturesOnly: boolean): number {
     const us = this.side;
     const them = us ^ 1;
+    const ownLo = this.occLo[us]!;
+    const ownHi = this.occHi[us]!;
+    let n = 0;
+
+    // Pawns
+    const pawn = pieceOf(us, PAWN);
+    let pLo = this.bbLo[pawn]!;
+    let pHi = this.bbHi[pawn]!;
+    while (pLo) {
+      const bit = pLo & -pLo;
+      const sq = 31 - Math.clz32(bit);
+      pLo ^= bit;
+      n = this.genPawn(sq, out, offset, n, capturesOnly);
+    }
+    while (pHi) {
+      const bit = pHi & -pHi;
+      const sq = 63 - Math.clz32(bit);
+      pHi ^= bit;
+      n = this.genPawn(sq, out, offset, n, capturesOnly);
+    }
+
+    // Knights, bishops, rooks, queens, king
+    for (let type = KNIGHT; type <= KING; type++) {
+      const piece = pieceOf(us, type);
+      let bLo = this.bbLo[piece]!;
+      let bHi = this.bbHi[piece]!;
+      while (bLo) {
+        const bit = bLo & -bLo;
+        const sq = 31 - Math.clz32(bit);
+        bLo ^= bit;
+        n = this.genPiece(sq, type, out, offset, n, ownLo, ownHi, capturesOnly);
+      }
+      while (bHi) {
+        const bit = bHi & -bHi;
+        const sq = 63 - Math.clz32(bit);
+        bHi ^= bit;
+        n = this.genPiece(sq, type, out, offset, n, ownLo, ownHi, capturesOnly);
+      }
+    }
+
+    if (!capturesOnly) n = this.genCastles(out, offset, n);
+    void them;
+    return n;
+  }
+
+  private genPawn(sq: number, out: Int32Array, offset: number, count: number, capturesOnly: boolean): number {
+    const us = this.side;
+    const dir = us === WHITE ? 8 : -8;
+    const promoRank = us === WHITE ? 7 : 0;
+    const startRank = us === WHITE ? 1 : 6;
     const b = this.board;
-    if (us === WHITE) {
-      if (this.kings[WHITE] !== 4) return;
+    const one = sq + dir;
+    if (b[one] === EMPTY) {
+      if (one >> 3 === promoRank) {
+        out[offset + count++] = encodeMove(sq, one, QUEEN, FLAG_PROMO);
+        if (!capturesOnly) {
+          out[offset + count++] = encodeMove(sq, one, ROOK, FLAG_PROMO);
+          out[offset + count++] = encodeMove(sq, one, BISHOP, FLAG_PROMO);
+          out[offset + count++] = encodeMove(sq, one, KNIGHT, FLAG_PROMO);
+        }
+      } else if (!capturesOnly) {
+        out[offset + count++] = encodeMove(sq, one);
+        if (sq >> 3 === startRank) {
+          const two = sq + dir * 2;
+          if (b[two] === EMPTY) out[offset + count++] = encodeMove(sq, two, 0, FLAG_DOUBLE);
+        }
+      }
+    }
+    const idx = (us << 6) | sq;
+    const them = us ^ 1;
+    let aLo = PAWN_ATT_LO[idx]! & this.occLo[them]!;
+    let aHi = PAWN_ATT_HI[idx]! & this.occHi[them]!;
+    while (aLo) {
+      const bit = aLo & -aLo;
+      const to = 31 - Math.clz32(bit);
+      aLo ^= bit;
+      count = this.emitPawnCapture(sq, to, promoRank, out, offset, count);
+    }
+    while (aHi) {
+      const bit = aHi & -aHi;
+      const to = 63 - Math.clz32(bit);
+      aHi ^= bit;
+      count = this.emitPawnCapture(sq, to, promoRank, out, offset, count);
+    }
+    if (this.ep >= 0) {
+      const e = this.ep;
+      const eLo = e < 32 ? PAWN_ATT_LO[idx]! : 0;
+      const eHi = e >= 32 ? PAWN_ATT_HI[idx]! : 0;
+      if (e < 32 ? ((eLo >>> e) & 1) !== 0 : ((eHi >>> (e - 32)) & 1) !== 0) {
+        out[offset + count++] = encodeMove(sq, e, 0, FLAG_CAPTURE | FLAG_EP);
+      }
+    }
+    return count;
+  }
+
+  private emitPawnCapture(
+    sq: number,
+    to: number,
+    promoRank: number,
+    out: Int32Array,
+    offset: number,
+    count: number,
+  ): number {
+    if (to >> 3 === promoRank) {
+      out[offset + count++] = encodeMove(sq, to, QUEEN, FLAG_CAPTURE | FLAG_PROMO);
+      out[offset + count++] = encodeMove(sq, to, ROOK, FLAG_CAPTURE | FLAG_PROMO);
+      out[offset + count++] = encodeMove(sq, to, BISHOP, FLAG_CAPTURE | FLAG_PROMO);
+      out[offset + count++] = encodeMove(sq, to, KNIGHT, FLAG_CAPTURE | FLAG_PROMO);
+    } else {
+      out[offset + count++] = encodeMove(sq, to, 0, FLAG_CAPTURE);
+    }
+    return count;
+  }
+
+  private genPiece(
+    sq: number,
+    type: number,
+    out: Int32Array,
+    offset: number,
+    count: number,
+    ownLo: number,
+    ownHi: number,
+    capturesOnly: boolean,
+  ): number {
+    if (type === KNIGHT) {
+      this.tmpLo = KNIGHT_ATT_LO[sq]!;
+      this.tmpHi = KNIGHT_ATT_HI[sq]!;
+    } else if (type === KING) {
+      this.tmpLo = KING_ATT_LO[sq]!;
+      this.tmpHi = KING_ATT_HI[sq]!;
+    } else if (type === BISHOP) {
+      this.bishopAttacks(sq);
+    } else if (type === ROOK) {
+      this.rookAttacks(sq);
+    } else {
+      // Queen: bishop rays plus rook rays.
+      this.bishopAttacks(sq);
+      const bLo = this.tmpLo;
+      const bHi = this.tmpHi;
+      this.rookAttacks(sq);
+      this.tmpLo |= bLo;
+      this.tmpHi |= bHi;
+    }
+    const them = this.side ^ 1;
+    const oppLo = this.occLo[them]!;
+    const oppHi = this.occHi[them]!;
+    let tLo = this.tmpLo & ~ownLo;
+    let tHi = this.tmpHi & ~ownHi;
+    while (tLo) {
+      const bit = tLo & -tLo;
+      const to = 31 - Math.clz32(bit);
+      tLo ^= bit;
+      if ((oppLo & bit) !== 0) out[offset + count++] = encodeMove(sq, to, 0, FLAG_CAPTURE);
+      else if (!capturesOnly) out[offset + count++] = encodeMove(sq, to);
+    }
+    while (tHi) {
+      const bit = tHi & -tHi;
+      const to = 63 - Math.clz32(bit);
+      tHi ^= bit;
+      if ((oppHi & bit) !== 0) out[offset + count++] = encodeMove(sq, to, 0, FLAG_CAPTURE);
+      else if (!capturesOnly) out[offset + count++] = encodeMove(sq, to);
+    }
+    return count;
+  }
+
+  private genCastles(out: Int32Array, offset: number, count: number): number {
+    const them = this.side ^ 1;
+    if (this.side === WHITE) {
+      if (this.kings[WHITE] !== 4) return count;
       if (this.castling & 1) {
         if (
-          b[5] === EMPTY &&
-          b[6] === EMPTY &&
-          b[7] === pieceOf(WHITE, ROOK) &&
+          this.board[5] === EMPTY &&
+          this.board[6] === EMPTY &&
+          this.board[7] === pieceOf(WHITE, ROOK) &&
           !this.isSquareAttacked(4, them) &&
           !this.isSquareAttacked(5, them) &&
           !this.isSquareAttacked(6, them)
         ) {
-          moves.push(encodeMove(4, 6, 0, FLAG_CASTLE));
+          out[offset + count++] = encodeMove(4, 6, 0, FLAG_CASTLE);
         }
       }
       if (this.castling & 2) {
         if (
-          b[1] === EMPTY &&
-          b[2] === EMPTY &&
-          b[3] === EMPTY &&
-          b[0] === pieceOf(WHITE, ROOK) &&
+          this.board[1] === EMPTY &&
+          this.board[2] === EMPTY &&
+          this.board[3] === EMPTY &&
+          this.board[0] === pieceOf(WHITE, ROOK) &&
           !this.isSquareAttacked(4, them) &&
           !this.isSquareAttacked(3, them) &&
           !this.isSquareAttacked(2, them)
         ) {
-          moves.push(encodeMove(4, 2, 0, FLAG_CASTLE));
+          out[offset + count++] = encodeMove(4, 2, 0, FLAG_CASTLE);
         }
       }
     } else {
-      if (this.kings[BLACK] !== 116) return;
+      if (this.kings[BLACK] !== 60) return count;
       if (this.castling & 4) {
         if (
-          b[117] === EMPTY &&
-          b[118] === EMPTY &&
-          b[119] === pieceOf(BLACK, ROOK) &&
-          !this.isSquareAttacked(116, them) &&
-          !this.isSquareAttacked(117, them) &&
-          !this.isSquareAttacked(118, them)
+          this.board[61] === EMPTY &&
+          this.board[62] === EMPTY &&
+          this.board[63] === pieceOf(BLACK, ROOK) &&
+          !this.isSquareAttacked(60, them) &&
+          !this.isSquareAttacked(61, them) &&
+          !this.isSquareAttacked(62, them)
         ) {
-          moves.push(encodeMove(116, 118, 0, FLAG_CASTLE));
+          out[offset + count++] = encodeMove(60, 62, 0, FLAG_CASTLE);
         }
       }
       if (this.castling & 8) {
         if (
-          b[113] === EMPTY &&
-          b[114] === EMPTY &&
-          b[115] === EMPTY &&
-          b[112] === pieceOf(BLACK, ROOK) &&
-          !this.isSquareAttacked(116, them) &&
-          !this.isSquareAttacked(115, them) &&
-          !this.isSquareAttacked(114, them)
+          this.board[57] === EMPTY &&
+          this.board[58] === EMPTY &&
+          this.board[59] === EMPTY &&
+          this.board[56] === pieceOf(BLACK, ROOK) &&
+          !this.isSquareAttacked(60, them) &&
+          !this.isSquareAttacked(59, them) &&
+          !this.isSquareAttacked(58, them)
         ) {
-          moves.push(encodeMove(116, 114, 0, FLAG_CASTLE));
+          out[offset + count++] = encodeMove(60, 58, 0, FLAG_CASTLE);
         }
       }
     }
+    return count;
   }
 
   /** Play a pseudo-legal move. Returns false and rolls back if the king is left in check. */
@@ -548,24 +845,24 @@ export class Board {
     if (!piece) return false;
     const type = typeOf(piece);
     const undoIndex = this.histPly;
-    const oldHashLo = this.hashLo;
-    const oldHashHi = this.hashHi;
     const oldCastling = this.castling;
     const oldEp = this.ep;
+    const oldHashLo = this.hashLo;
+    const oldHashHi = this.hashHi;
 
     this.undoMove[undoIndex] = move;
     this.undoCastling[undoIndex] = oldCastling;
     this.undoEp[undoIndex] = oldEp;
     this.undoHalfmove[undoIndex] = this.halfmove;
     this.undoFullmove[undoIndex] = this.fullmove;
-    this.undoKingW[undoIndex] = this.kings[0]!;
-    this.undoKingB[undoIndex] = this.kings[1]!;
     this.undoHashLo[undoIndex] = oldHashLo;
     this.undoHashHi[undoIndex] = oldHashHi;
+    this.undoMg[undoIndex] = this.mgPsq;
+    this.undoEg[undoIndex] = this.egPsq;
+    this.undoPhase[undoIndex] = this.phase;
 
     let lo = oldHashLo;
     let hi = oldHashHi;
-    // Remove old state-dependent keys.
     lo ^= Z_CASTLE_LO[oldCastling]!;
     hi ^= Z_CASTLE_HI[oldCastling]!;
     if (oldEp >= 0) {
@@ -574,12 +871,14 @@ export class Board {
     }
 
     let captured: number = EMPTY;
+    let capSq = to;
     if (flags & FLAG_EP) {
-      const capSq = to - (us === WHITE ? 16 : -16);
+      capSq = to - (us === WHITE ? 8 : -8);
       captured = this.board[capSq]!;
       if (captured) {
         lo ^= Z_PIECE_LO[captured]![capSq]!;
         hi ^= Z_PIECE_HI[captured]![capSq]!;
+        this.removePiece(captured, capSq);
         this.board[capSq] = EMPTY;
       }
     } else {
@@ -587,16 +886,18 @@ export class Board {
       if (captured) {
         lo ^= Z_PIECE_LO[captured]![to]!;
         hi ^= Z_PIECE_HI[captured]![to]!;
+        this.removePiece(captured, to);
       }
     }
     this.undoCaptured[undoIndex] = captured;
 
-    // Move the piece (and promote, if this is a promotion).
     lo ^= Z_PIECE_LO[piece]![from]!;
     hi ^= Z_PIECE_HI[piece]![from]!;
+    this.removePiece(piece, from);
     this.board[from] = EMPTY;
     const placed = promo ? pieceOf(us, promo) : piece;
     this.board[to] = placed;
+    this.placePiece(placed, to);
     lo ^= Z_PIECE_LO[placed]![to]!;
     hi ^= Z_PIECE_HI[placed]![to]!;
 
@@ -604,12 +905,15 @@ export class Board {
       this.kings[us] = to;
       this.castling &= us === WHITE ? ~3 : ~12;
       if (flags & FLAG_CASTLE) {
-        const rankBase = us === WHITE ? 0 : 112;
-        const rookFrom = (to & 7) === 6 ? rankBase + 7 : rankBase;
-        const rookTo = (to & 7) === 6 ? rankBase + 5 : rankBase + 3;
+        const rankBase = us === WHITE ? 0 : 56;
+        const kingSide = (to & 7) === 6;
+        const rookFrom = rankBase + (kingSide ? 7 : 0);
+        const rookTo = rankBase + (kingSide ? 5 : 3);
         const rook = pieceOf(us, ROOK);
         this.board[rookFrom] = EMPTY;
         this.board[rookTo] = rook;
+        this.removePiece(rook, rookFrom);
+        this.placePiece(rook, rookTo);
         lo ^= Z_PIECE_LO[rook]![rookFrom]! ^ Z_PIECE_LO[rook]![rookTo]!;
         hi ^= Z_PIECE_HI[rook]![rookFrom]! ^ Z_PIECE_HI[rook]![rookTo]!;
       }
@@ -619,17 +923,16 @@ export class Board {
       if (clear) this.castling &= ~clear;
     }
     if (captured) {
-      const clear = CASTLE_CLEAR[to]!;
+      const clear = CASTLE_CLEAR[capSq]!;
       if (clear) this.castling &= ~clear;
     }
 
     let newEp = -1;
-    if (flags & FLAG_DOUBLE) newEp = from + (us === WHITE ? 16 : -16);
+    if (flags & FLAG_DOUBLE) newEp = from + (us === WHITE ? 8 : -8);
     this.ep = newEp;
     this.halfmove = type === PAWN || captured ? 0 : this.halfmove + 1;
     if (us === BLACK) this.fullmove++;
 
-    this.castling &= this.castlingMask();
     lo ^= Z_CASTLE_LO[this.castling]!;
     hi ^= Z_CASTLE_HI[this.castling]!;
     if (newEp >= 0) {
@@ -638,8 +941,8 @@ export class Board {
     }
     lo ^= Z_SIDE_LO;
     hi ^= Z_SIDE_HI;
-    this.hashLo = lo >>> 0;
-    this.hashHi = hi >>> 0;
+    this.hashLo = lo | 0;
+    this.hashHi = hi | 0;
     this.side = them;
     if (undoIndex + 1 >= MAX_HISTORY) {
       this.histPly = undoIndex + 1;
@@ -657,22 +960,6 @@ export class Board {
     return true;
   }
 
-  /** Make a pseudo-legal move without the king-safety check (root conversion helper). */
-  private castlingMask(): number {
-    let mask = 15;
-    if (this.board[4] !== pieceOf(WHITE, KING)) mask &= ~3;
-    else {
-      if (this.board[7] !== pieceOf(WHITE, ROOK)) mask &= ~1;
-      if (this.board[0] !== pieceOf(WHITE, ROOK)) mask &= ~2;
-    }
-    if (this.board[116] !== pieceOf(BLACK, KING)) mask &= ~12;
-    else {
-      if (this.board[119] !== pieceOf(BLACK, ROOK)) mask &= ~4;
-      if (this.board[112] !== pieceOf(BLACK, ROOK)) mask &= ~8;
-    }
-    return mask;
-  }
-
   unmakeMove(): void {
     if (this.histPly <= 0) return;
     const undoIndex = this.histPly - 1;
@@ -682,44 +969,45 @@ export class Board {
     const promo = movePromo(move);
     const flags = moveFlags(move);
     const us = this.side ^ 1; // the side that made the move
-    const them = this.side;
 
     this.side = us;
     this.castling = this.undoCastling[undoIndex]!;
     this.ep = this.undoEp[undoIndex]!;
     this.halfmove = this.undoHalfmove[undoIndex]!;
     this.fullmove = this.undoFullmove[undoIndex]!;
-    this.kings[0] = this.undoKingW[undoIndex]!;
-    this.kings[1] = this.undoKingB[undoIndex]!;
     this.hashLo = this.undoHashLo[undoIndex]!;
     this.hashHi = this.undoHashHi[undoIndex]!;
+    this.mgPsq = this.undoMg[undoIndex]!;
+    this.egPsq = this.undoEg[undoIndex]!;
+    this.phase = this.undoPhase[undoIndex]!;
 
-    // Move the piece back.
     const moved = this.board[to]!;
     const original = promo ? pieceOf(us, PAWN) : moved;
+    this.togglePiece(moved, to);
     this.board[to] = EMPTY;
     this.board[from] = original;
+    this.togglePiece(original, from);
 
     if (flags & FLAG_CASTLE) {
-      const rankBase = us === WHITE ? 0 : 112;
-      const rookFrom = (to & 7) === 6 ? rankBase + 7 : rankBase;
-      const rookTo = (to & 7) === 6 ? rankBase + 5 : rankBase + 3;
+      const rankBase = us === WHITE ? 0 : 56;
+      const kingSide = (to & 7) === 6;
+      const rookFrom = rankBase + (kingSide ? 7 : 0);
+      const rookTo = rankBase + (kingSide ? 5 : 3);
       const rook = pieceOf(us, ROOK);
       this.board[rookTo] = EMPTY;
       this.board[rookFrom] = rook;
+      this.togglePiece(rook, rookTo);
+      this.togglePiece(rook, rookFrom);
     }
 
     const captured = this.undoCaptured[undoIndex]!;
     if (captured) {
-      if (flags & FLAG_EP) {
-        const capSq = to - (us === WHITE ? 16 : -16);
-        this.board[capSq] = captured;
-      } else {
-        this.board[to] = captured;
-      }
+      const capSq = flags & FLAG_EP ? to - (us === WHITE ? 8 : -8) : to;
+      this.board[capSq] = captured;
+      this.togglePiece(captured, capSq);
     }
+    if (typeOf(original) === KING) this.kings[us] = from;
     this.histPly = undoIndex;
-    void them;
   }
 
   /** Null move for pruning. Not legal chess; call makeNull/unmakeNull in pairs. */
@@ -738,8 +1026,8 @@ export class Board {
     }
     lo ^= Z_SIDE_LO;
     hi ^= Z_SIDE_HI;
-    this.hashLo = lo >>> 0;
-    this.hashHi = hi >>> 0;
+    this.hashLo = lo | 0;
+    this.hashHi = hi | 0;
     this.ep = -1;
     this.halfmove++;
     this.side ^= 1;
@@ -765,17 +1053,29 @@ export class Board {
   }
 
   isInsufficientMaterial(): boolean {
+    const heavy =
+      this.bbLo[PAWN]! | this.bbHi[PAWN]! |
+      this.bbLo[ROOK]! | this.bbHi[ROOK]! |
+      this.bbLo[QUEEN]! | this.bbHi[QUEEN]! |
+      this.bbLo[pieceOf(BLACK, PAWN)]! | this.bbHi[pieceOf(BLACK, PAWN)]! |
+      this.bbLo[pieceOf(BLACK, ROOK)]! | this.bbHi[pieceOf(BLACK, ROOK)]! |
+      this.bbLo[pieceOf(BLACK, QUEEN)]! | this.bbHi[pieceOf(BLACK, QUEEN)]!;
+    if (heavy !== 0) return false;
     let minors = 0;
-    for (let sq = 0; sq < 128; sq++) {
-      if (sq & 0x88) {
-        sq += 7;
-        continue;
+    for (let t = KNIGHT; t <= BISHOP; t++) {
+      for (let c = 0; c < 2; c++) {
+        const p = pieceOf(c, t);
+        let x = this.bbLo[p]!;
+        while (x !== 0) {
+          x &= x - 1;
+          minors++;
+        }
+        x = this.bbHi[p]!;
+        while (x !== 0) {
+          x &= x - 1;
+          minors++;
+        }
       }
-      const p = this.board[sq]!;
-      if (!p) continue;
-      const t = typeOf(p);
-      if (t === PAWN || t === ROOK || t === QUEEN) return false;
-      if (t === KNIGHT || t === BISHOP) minors++;
     }
     return minors <= 1;
   }

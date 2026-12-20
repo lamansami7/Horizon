@@ -1,5 +1,7 @@
-// HS Engine search: iterative deepening alpha-beta with quiescence, a
-// transposition table, null-move pruning, late move reductions and MultiPV.
+// HS Engine search: iterative deepening alpha-beta with aspiration windows,
+// principal variation search, quiescence, a shared transposition table,
+// null-move pruning, late move reductions, static exchange evaluation and
+// MultiPV.
 //
 // Written from scratch for this project. It has no dependency on any other
 // chess engine.
@@ -7,6 +9,7 @@
 import type { Candidate, EngineResult } from "../engine";
 import {
   BISHOP,
+  BLACK,
   Board,
   FLAG_CAPTURE,
   FLAG_EP,
@@ -18,22 +21,30 @@ import {
   QUEEN,
   ROOK,
   WHITE,
+  KNIGHT_ATT_HI,
+  KNIGHT_ATT_LO,
+  KING_ATT_HI,
+  KING_ATT_LO,
+  PAWN_ATT_HI,
+  PAWN_ATT_LO,
+  RAY_HI,
+  RAY_LO,
   colorOf,
-  typeOf,
   moveFlags,
   moveFrom,
   movePromo,
   moveTo,
   moveToUci,
   pieceOf,
+  typeOf,
   type HistorySeed,
 } from "./board";
-import { evaluate } from "./eval";
+import { evaluate as evaluate } from "./eval";
 
 const INF = 32000;
 const MATE = 30000;
 const MATE_BOUND = 29000;
-const MAX_PLY = 96;
+const MAX_PLY = 128;
 const ABORT = { aborted: true } as const;
 
 export type HsAnalyzeOptions = {
@@ -54,21 +65,19 @@ export type SearchInfo = (result: EngineResult) => void;
 // it between moves, so a position seen on the previous move is still available
 // at the start of the next search. Callers that need a clean table pass
 // `fresh: true`.
-const TT_SIZE = 1 << 20;
+const TT_SIZE = 1 << 21;
 const TT_MASK = TT_SIZE - 1;
 const TT_EXACT = 1;
 const TT_LOWER = 2;
 const TT_UPPER = 3;
 
 class TranspositionTable {
-  private readonly lo = new Uint32Array(TT_SIZE);
-  private readonly hi = new Uint32Array(TT_SIZE);
+  private readonly keys = new Uint32Array(TT_SIZE);
   private readonly moves = new Int32Array(TT_SIZE);
   private readonly scores = new Int16Array(TT_SIZE);
   private readonly depths = new Int8Array(TT_SIZE);
   private readonly flags = new Uint8Array(TT_SIZE);
-  private readonly used = new Uint8Array(TT_SIZE);
-  private readonly gens = new Uint16Array(TT_SIZE);
+  private readonly gens = new Uint8Array(TT_SIZE);
   private generation = 1;
 
   // Result of the last probe, kept in fields so probing does not allocate.
@@ -78,24 +87,22 @@ class TranspositionTable {
   flag = 0;
 
   clear(): void {
-    this.used.fill(0);
+    this.gens.fill(0);
     this.generation = 1;
   }
 
   /** Mark a new search; stale entries become the first to be replaced. */
   nextGeneration(): void {
     this.generation++;
-    if (this.generation >= 0xffff) {
-      this.used.fill(0);
+    if (this.generation > 250) {
+      this.gens.fill(0);
       this.generation = 1;
     }
   }
 
   probe(lo: number, hi: number, ply: number): boolean {
-    const idx = (lo ^ (hi >>> 13)) & TT_MASK;
-    if (!this.used[idx] || this.lo[idx] !== lo || this.hi[idx] !== hi) {
-      return false;
-    }
+    const idx = lo & TT_MASK;
+    if (this.gens[idx] === 0 || this.keys[idx] !== hi >>> 0) return false;
     const stored = this.scores[idx]!;
     let score = stored;
     if (stored >= MATE_BOUND) score = stored - ply;
@@ -116,36 +123,31 @@ class TranspositionTable {
     move: number,
     ply: number,
   ): void {
-    const idx = (lo ^ (hi >>> 13)) & TT_MASK;
-    if (this.used[idx] && this.lo[idx] === lo && this.hi[idx] === hi) {
-      // Same position: keep the deeper result.
-      if (this.depths[idx]! > depth) return;
+    const idx = lo & TT_MASK;
+    const key = hi >>> 0;
+    const occupied = this.gens[idx] !== 0;
+    if (occupied && this.keys[idx] === key) {
+      const oldDepth = this.depths[idx]!;
+      if (oldDepth > depth + 1) return;
+      if (oldDepth === depth && this.flags[idx] === TT_EXACT && flag !== TT_EXACT) return;
     } else if (
-      this.used[idx] &&
+      occupied &&
       this.gens[idx] === this.generation &&
-      this.depths[idx]! > depth + 3
+      this.depths[idx]! > depth + 2 &&
+      this.flags[idx] === TT_EXACT
     ) {
-      // Fresh entries from this search are kept unless the new one is close.
       return;
     }
     let stored = score;
     if (stored >= MATE_BOUND) stored += ply;
     else if (stored <= -MATE_BOUND) stored -= ply;
     stored = Math.max(-32767, Math.min(32767, stored));
-    this.used[idx] = 1;
     this.gens[idx] = this.generation;
-    this.lo[idx] = lo;
-    this.hi[idx] = hi;
+    this.keys[idx] = key;
     this.moves[idx] = move;
     this.scores[idx] = stored;
     this.depths[idx] = Math.max(-128, Math.min(127, depth));
     this.flags[idx] = flag;
-  }
-
-  moveFor(lo: number, hi: number): number {
-    const idx = (lo ^ (hi >>> 13)) & TT_MASK;
-    if (!this.used[idx] || this.lo[idx] !== lo || this.hi[idx] !== hi) return 0;
-    return this.moves[idx]!;
   }
 }
 
@@ -156,122 +158,165 @@ const sharedTT = new TranspositionTable();
 /* -------------------------------------------------------------------------- */
 
 const SEE_VALUE = [0, 100, 320, 330, 500, 900, 10000] as const;
-const KNIGHT_OFFSETS = [33, 31, 18, 14, -33, -31, -18, -14] as const;
-const KING_OFFSETS = [17, 16, 15, 1, -17, -16, -15, -1] as const;
-const BISHOP_DIRS = [17, 15, -17, -15] as const;
-const ROOK_DIRS = [16, -16, 1, -1] as const;
 
-/** Least valuable piece of `side` that attacks `sq`, or -1. */
-function leastValuableAttacker(b: Int8Array, sq: number, side: number): number {
-  const pawn = pieceOf(side, PAWN);
-  if (side === WHITE) {
-    const p1 = sq - 17;
-    const p2 = sq - 15;
-    if ((p1 & 0x88) === 0 && b[p1] === pawn) return p1;
-    if ((p2 & 0x88) === 0 && b[p2] === pawn) return p2;
-  } else {
-    const p1 = sq + 15;
-    const p2 = sq + 17;
-    if ((p1 & 0x88) === 0 && b[p1] === pawn) return p1;
-    if ((p2 & 0x88) === 0 && b[p2] === pawn) return p2;
-  }
-  const knight = pieceOf(side, KNIGHT);
-  for (let i = 0; i < 8; i++) {
-    const from = sq + KNIGHT_OFFSETS[i]!;
-    if ((from & 0x88) === 0 && b[from] === knight) return from;
-  }
-  const bishop = pieceOf(side, BISHOP);
-  const rook = pieceOf(side, ROOK);
-  const queen = pieceOf(side, QUEEN);
-  let queenFrom = -1;
-  for (let i = 0; i < 4; i++) {
-    const dir = BISHOP_DIRS[i]!;
-    let from = sq + dir;
-    while ((from & 0x88) === 0) {
-      const p = b[from]!;
-      if (p) {
-        if (p === bishop) return from;
-        if (p === queen && queenFrom < 0) queenFrom = from;
-        break;
-      }
-      from += dir;
+// Scratch state for SEE. Evaluation is single-threaded and SEE does not call
+// itself across different moves, so one set of buffers is enough.
+const seeBoard = new Int8Array(64);
+const seeBbLo = new Int32Array(16);
+const seeBbHi = new Int32Array(16);
+let seeOccLo = 0;
+let seeOccHi = 0;
+let seeAttLo = 0;
+let seeAttHi = 0;
+
+function seeToggle(piece: number, sq: number): void {
+  const bitLo = sq < 32 ? 1 << sq : 0;
+  const bitHi = sq >= 32 ? 1 << (sq - 32) : 0;
+  seeBbLo[piece]! ^= bitLo;
+  seeBbHi[piece]! ^= bitHi;
+  seeOccLo ^= bitLo;
+  seeOccHi ^= bitHi;
+}
+
+function seeSlider(sq: number, d0: number, d1: number, d2: number, d3: number): void {
+  let aLo = 0;
+  let aHi = 0;
+  for (let k = 0; k < 4; k++) {
+    const d = k === 0 ? d0 : k === 1 ? d1 : k === 2 ? d2 : d3;
+    const idx = (d << 6) | sq;
+    let rL = RAY_LO[idx]!;
+    let rH = RAY_HI[idx]!;
+    const bl = rL & seeOccLo;
+    const bh = rH & seeOccHi;
+    if ((bl | bh) !== 0) {
+      let bsq: number;
+      if (d < 4) bsq = bl !== 0 ? 31 - Math.clz32(bl & -bl) : 63 - Math.clz32(bh & -bh);
+      else bsq = bh !== 0 ? 63 - Math.clz32(bh) : 31 - Math.clz32(bl);
+      const bi = (d << 6) | bsq;
+      rL ^= RAY_LO[bi]!;
+      rH ^= RAY_HI[bi]!;
     }
+    aLo |= rL;
+    aHi |= rH;
   }
-  for (let i = 0; i < 4; i++) {
-    const dir = ROOK_DIRS[i]!;
-    let from = sq + dir;
-    while ((from & 0x88) === 0) {
-      const p = b[from]!;
-      if (p) {
-        if (p === rook) return from;
-        if (p === queen && queenFrom < 0) queenFrom = from;
-        break;
-      }
-      from += dir;
-    }
+  seeAttLo = aLo;
+  seeAttHi = aHi;
+}
+
+function firstBit(lo: number, hi: number): number {
+  return lo !== 0 ? 31 - Math.clz32(lo & -lo) : 63 - Math.clz32(hi & -hi);
+}
+
+/** Least valuable piece of `side` that attacks `sq` on the scratch board, or -1. */
+function seeLva(sq: number, side: number): number {
+  const pPawn = pieceOf(side, PAWN);
+  let bLo = PAWN_ATT_LO[((side ^ 1) << 6) | sq]! & seeBbLo[pPawn]!;
+  let bHi = PAWN_ATT_HI[((side ^ 1) << 6) | sq]! & seeBbHi[pPawn]!;
+  if ((bLo | bHi) !== 0) return firstBit(bLo, bHi);
+  const pN = pieceOf(side, KNIGHT);
+  bLo = KNIGHT_ATT_LO[sq]! & seeBbLo[pN]!;
+  bHi = KNIGHT_ATT_HI[sq]! & seeBbHi[pN]!;
+  if ((bLo | bHi) !== 0) return firstBit(bLo, bHi);
+  const pB = pieceOf(side, BISHOP);
+  const pR = pieceOf(side, ROOK);
+  const pQ = pieceOf(side, QUEEN);
+  const diagLo = seeBbLo[pB]! | seeBbLo[pQ]!;
+  const diagHi = seeBbHi[pB]! | seeBbHi[pQ]!;
+  if ((diagLo | diagHi) !== 0) {
+    seeSlider(sq, 2, 3, 6, 7);
+    const hBLo = seeAttLo & seeBbLo[pB]!;
+    const hBHi = seeAttHi & seeBbHi[pB]!;
+    if ((hBLo | hBHi) !== 0) return firstBit(hBLo, hBHi);
+    const hQLo = seeAttLo & seeBbLo[pQ]!;
+    const hQHi = seeAttHi & seeBbHi[pQ]!;
+    if ((hQLo | hQHi) !== 0) return firstBit(hQLo, hQHi);
   }
-  if (queenFrom >= 0) return queenFrom;
-  const king = pieceOf(side, KING);
-  for (let i = 0; i < 8; i++) {
-    const from = sq + KING_OFFSETS[i]!;
-    if ((from & 0x88) === 0 && b[from] === king) return from;
+  const strLo = seeBbLo[pR]! | seeBbLo[pQ]!;
+  const strHi = seeBbHi[pR]! | seeBbHi[pQ]!;
+  if ((strLo | strHi) !== 0) {
+    seeSlider(sq, 0, 1, 4, 5);
+    const hRLo = seeAttLo & seeBbLo[pR]!;
+    const hRHi = seeAttHi & seeBbHi[pR]!;
+    if ((hRLo | hRHi) !== 0) return firstBit(hRLo, hRHi);
+    const hQLo = seeAttLo & seeBbLo[pQ]!;
+    const hQHi = seeAttHi & seeBbHi[pQ]!;
+    if ((hQLo | hQHi) !== 0) return firstBit(hQLo, hQHi);
   }
+  const pK = pieceOf(side, KING);
+  bLo = KING_ATT_LO[sq]! & seeBbLo[pK]!;
+  bHi = KING_ATT_HI[sq]! & seeBbHi[pK]!;
+  if ((bLo | bHi) !== 0) return firstBit(bLo, bHi);
   return -1;
 }
 
-/** Best material gain for `side` after captures on `to`; 0 means stand pat. */
-function seeRecapture(b: Int8Array, to: number, side: number): number {
-  const from = leastValuableAttacker(b, to, side);
+function seeSeq(to: number, side: number, occupant: number): number {
+  const from = seeLva(to, side);
   if (from < 0) return 0;
-  const attacker = b[from]!;
-  const victim = b[to]!;
-  const gain = SEE_VALUE[typeOf(victim)]!;
-  b[from] = 0;
-  b[to] = attacker;
-  const next = gain - seeRecapture(b, to, side ^ 1);
-  b[to] = victim;
-  b[from] = attacker;
-  return Math.max(0, next);
+  const attacker = seeBoard[from]!;
+  const gain = SEE_VALUE[typeOf(occupant)]!;
+  seeBoard[from] = 0;
+  seeBoard[to] = attacker;
+  seeToggle(occupant, to);
+  seeToggle(attacker, from);
+  seeToggle(attacker, to);
+  const reply = seeSeq(to, side ^ 1, attacker);
+  seeBoard[to] = occupant;
+  seeBoard[from] = attacker;
+  seeToggle(attacker, to);
+  seeToggle(attacker, from);
+  seeToggle(occupant, to);
+  const diff = gain - reply;
+  return diff > 0 ? diff : 0;
 }
 
 /** Static exchange score of a capture move, in centipawns for the mover. */
 export function seeCapture(board: Board, move: number): number {
   const flags = moveFlags(move);
-  const b = board.board;
   const from = moveFrom(move);
   const to = moveTo(move);
   const us = board.side;
-  const attacker = b[from]!;
+  const attacker = board.board[from]!;
+  const promo = movePromo(move);
+  seeBbLo.set(board.bbLo);
+  seeBbHi.set(board.bbHi);
+  seeOccLo = board.allLo;
+  seeOccHi = board.allHi;
+  seeBoard.set(board.board);
+
   let gain: number;
-  let epSquare = -1;
-  let epSaved = 0;
   if (flags & FLAG_EP) {
-    epSquare = to - (us === WHITE ? 16 : -16);
-    epSaved = b[epSquare]!;
-    b[epSquare] = 0;
+    const capSq = to - (us === WHITE ? 8 : -8);
+    const victim = seeBoard[capSq]!;
     gain = SEE_VALUE[PAWN]!;
+    seeToggle(victim, capSq);
+    seeBoard[capSq] = 0;
   } else {
-    gain = SEE_VALUE[typeOf(b[to]!)]!;
+    const victim = seeBoard[to]!;
+    gain = SEE_VALUE[typeOf(victim)]!;
+    seeToggle(victim, to);
   }
-  if (flags & FLAG_PROMO) gain += SEE_VALUE[movePromo(move)]! - SEE_VALUE[PAWN]!;
-  const savedTo = b[to]!;
-  b[from] = 0;
-  b[to] = flags & FLAG_PROMO ? pieceOf(us, movePromo(move)) : attacker;
-  const result = gain - seeRecapture(b, to, us ^ 1);
-  b[to] = savedTo;
-  b[from] = attacker;
-  if (epSquare >= 0) b[epSquare] = epSaved;
-  return result;
+  let placed = attacker;
+  if (promo) {
+    placed = pieceOf(us, promo);
+    gain += SEE_VALUE[promo]! - SEE_VALUE[PAWN]!;
+  }
+  seeToggle(attacker, from);
+  seeBoard[from] = 0;
+  seeBoard[to] = placed;
+  seeToggle(placed, to);
+  if (promo) {
+    // The pawn promoted: its bitboard entry was toggled off at `from` and the
+    // promoted piece was toggled on at `to`, which is what we want.
+    seeBoard[from] = 0;
+  }
+  return gain - seeSeq(to, us ^ 1, placed);
 }
 
-/** True when a capture is almost certainly losing material (SEE below zero). */
 function isLosingCapture(board: Board, move: number): boolean {
   const flags = moveFlags(move);
   if (flags & FLAG_PROMO) return false;
   const victimType = flags & FLAG_EP ? PAWN : typeOf(board.board[moveTo(move)]!);
   const attackerType = typeOf(board.board[moveFrom(move)]!);
-  // Capturing with a piece of equal or lower value is never suspicious enough
-  // to pay for a full exchange calculation.
   if (SEE_VALUE[attackerType]! <= SEE_VALUE[victimType]!) return false;
   return seeCapture(board, move) < 0;
 }
@@ -290,19 +335,27 @@ type RootMove = {
 
 const CAPTURE_FLAGS = FLAG_CAPTURE | FLAG_EP | FLAG_PROMO;
 
-function hasNonPawnMaterial(board: Board, color: number): boolean {
-  const b = board.board;
-  for (let sq = 0; sq < 128; sq++) {
-    if (sq & 0x88) {
-      sq += 7;
-      continue;
-    }
-    const piece = b[sq]!;
-    if (!piece || colorOf(piece) !== color) continue;
-    const type = typeOf(piece);
-    if (type === KNIGHT || type === BISHOP || type === ROOK || type === QUEEN) return true;
+const LMR_TABLE = new Int32Array(64 * 64);
+for (let d = 1; d < 64; d++) {
+  for (let m = 1; m < 64; m++) {
+    LMR_TABLE[(d << 6) | m] = Math.floor(0.8 + Math.log(d) * Math.log(m) * 0.65);
   }
-  return false;
+}
+
+function hasNonPawnMaterial(board: Board, color: number): boolean {
+  const bbLo = board.bbLo;
+  const bbHi = board.bbHi;
+  const lo =
+    bbLo[pieceOf(color, KNIGHT)]! |
+    bbLo[pieceOf(color, BISHOP)]! |
+    bbLo[pieceOf(color, ROOK)]! |
+    bbLo[pieceOf(color, QUEEN)]!;
+  const hi =
+    bbHi[pieceOf(color, KNIGHT)]! |
+    bbHi[pieceOf(color, BISHOP)]! |
+    bbHi[pieceOf(color, ROOK)]! |
+    bbHi[pieceOf(color, QUEEN)]!;
+  return (lo | hi) !== 0;
 }
 
 function mateAndCp(score: number): { scoreCp: number | null; mate: number | null } {
@@ -315,12 +368,17 @@ export class HsSearch {
   private readonly board: Board;
   private readonly tt = sharedTT;
   private readonly killers = new Int32Array(MAX_PLY * 2);
-  private readonly history = new Int32Array(2 * 16384);
-  private readonly counter = new Int32Array(2 * 16384);
+  private readonly history = new Int32Array(2 * 4096);
+  private readonly counter = new Int32Array(2 * 4096);
   private readonly moveStack = new Int32Array(MAX_PLY);
+  private readonly evalStack = new Int32Array(MAX_PLY + 2);
   private readonly pvTable = new Int32Array(MAX_PLY * MAX_PLY);
   private readonly pvLength = new Int32Array(MAX_PLY);
-  private readonly moveScores = new Int32Array(256);
+  private readonly moveBuf = new Int32Array(MAX_PLY * 256);
+  private readonly scoreBuf = new Int32Array(MAX_PLY * 256);
+  private readonly tmpScores = new Int32Array(256);
+  private readonly tmpPvs: (number[] | null)[] = new Array(256).fill(null);
+  private readonly tmpUsed = new Uint8Array(256);
 
   private nodes = 0;
   private deadline = 0;
@@ -344,7 +402,8 @@ export class HsSearch {
   analyze(options: HsAnalyzeOptions, onInfo?: SearchInfo): EngineResult {
     const started = performance.now();
     const movetime = Math.max(1, options.movetime);
-    this.deadline = started + Math.max(2, movetime - 25);
+    const margin = Math.min(30, Math.max(2, Math.floor(movetime * 0.03)));
+    this.deadline = started + Math.max(2, movetime - margin);
     this.multiPv = Math.max(1, Math.min(32, Math.floor(options.multipv ?? 1)));
     this.maxDepth = Math.max(1, Math.min(64, Math.floor(options.depth)));
     this.info = onInfo;
@@ -354,6 +413,7 @@ export class HsSearch {
     this.history.fill(0);
     this.counter.fill(0);
     this.moveStack.fill(0);
+    this.evalStack.fill(0);
     if (options.fresh) this.tt.clear();
     else this.tt.nextGeneration();
 
@@ -390,20 +450,43 @@ export class HsSearch {
       if (!this.board.makeMove(root.move)) continue;
       const score = -evaluate(this.board);
       this.board.unmakeMove();
-      root.score = score;
-      root.depth = 1;
       if (score > bestFallbackScore) {
         bestFallbackScore = score;
         bestFallback = root;
       }
     }
 
+    let prevScore = 0;
     try {
       for (let depth = 1; depth <= this.maxDepth; depth++) {
         if (this.completedDepth > 0 && performance.now() >= this.deadline) break;
-        this.searchRoot(depth, rootMoves);
-        rootMoves.sort((a, b) => b.score - a.score);
+        let iterScore = 0;
+        if (this.multiPv === 1) {
+          let delta = 20;
+          let alpha = depth >= 4 ? prevScore - delta : -INF;
+          let beta = depth >= 4 ? prevScore + delta : INF;
+          for (;;) {
+            const res = this.searchRootSingle(depth, rootMoves, alpha, beta);
+            if (res.score <= alpha && alpha > -INF) {
+              delta *= 2;
+              alpha = Math.max(-INF, prevScore - delta);
+              continue;
+            }
+            if (res.score >= beta && beta < INF) {
+              delta *= 2;
+              beta = Math.min(INF, prevScore + delta);
+              continue;
+            }
+            iterScore = res.score;
+            break;
+          }
+          rootMoves.sort((a, b) => b.score - a.score);
+        } else {
+          iterScore = this.searchRootMulti(depth, rootMoves);
+          rootMoves.sort((a, b) => b.score - a.score);
+        }
         this.completedDepth = depth;
+        prevScore = iterScore;
         const snapshot = this.snapshot(rootMoves, started);
         this.info?.(snapshot);
         if (performance.now() >= this.deadline) break;
@@ -413,34 +496,8 @@ export class HsSearch {
     }
 
     if (this.completedDepth === 0) {
-      // No full iteration finished: use the static one-ply scores.
       rootMoves.sort((a, b) => b.score - a.score);
-      if (bestFallbackScore > rootMoves[0]!.score) {
-        const idx = rootMoves.indexOf(bestFallback);
-        if (idx > 0) {
-          rootMoves.splice(idx, 1);
-          rootMoves.unshift(bestFallback);
-        }
-      }
-    }
-
-    // Attach PVs for the listed candidates from the last completed iteration.
-    for (const root of rootMoves) {
-      const pv = root.pv;
-      if (pv.length === 1) {
-        const child = new Board(this.rootFen);
-        if (child.makeMove(root.move)) {
-          const line = [root.move];
-          const current = child;
-          for (let i = 0; i < 14; i++) {
-            const next = this.tt.moveFor(current.hashLo, current.hashHi);
-            if (!next) break;
-            if (!current.makeMove(next)) break;
-            line.push(next);
-          }
-          root.pv = line;
-        }
-      }
+      rootMoves[0] = bestFallback;
     }
 
     return this.snapshot(rootMoves, started);
@@ -487,13 +544,11 @@ export class HsSearch {
   private initialOrder(move: number): number {
     const flags = moveFlags(move);
     let score = 0;
-    if (flags & CAPTURE_FLAGS) {
-      score += 100000 + this.captureScore(move);
-    }
-    if (flags & 4) score += 300; // castling
+    if (flags & CAPTURE_FLAGS) score += 100000 + this.captureScore(move);
+    if (flags & 4) score += 300;
     const to = moveTo(move);
     const file = to & 7;
-    const rank = to >> 4;
+    const rank = to >> 3;
     if (file >= 2 && file <= 5 && rank >= 2 && rank <= 5) score += 12;
     return score;
   }
@@ -509,126 +564,176 @@ export class HsSearch {
     return score;
   }
 
-  private searchRoot(depth: number, rootMoves: RootMove[]): void {
-    const n = rootMoves.length;
-    const k = Math.min(this.multiPv, n);
-    // Keep the previous iteration intact until this one finishes: a clock
-    // cutoff mid-iteration must leave a consistent ranking, not half-new scores.
-    const newScores = new Int32Array(n).fill(-INF);
-    const newDepths = new Int32Array(n);
-    const newPvs: (number[] | null)[] = new Array(n).fill(null);
+  private extractPv(rootMove: number, childPly: number): number[] {
+    const pv = [rootMove];
+    const length = this.pvLength[childPly] ?? childPly;
+    for (let j = childPly; j < length && j < MAX_PLY; j++) {
+      const m = this.pvTable[childPly * MAX_PLY + j]!;
+      if (!m) break;
+      pv.push(m);
+    }
+    return pv;
+  }
 
+  /** Search every root move at `depth`. Commit scores only when fully resolved. */
+  private searchRootSingle(
+    depth: number,
+    rootMoves: RootMove[],
+    alpha: number,
+    beta: number,
+  ): { score: number } {
+    const n = rootMoves.length;
+    this.tmpScores.fill(-INF, 0, n);
+    this.tmpPvs.fill(null, 0, n);
+    let alphaCur = alpha;
+    let bestScore = -INF;
     for (let i = 0; i < n; i++) {
       if (this.completedDepth > 0 && performance.now() >= this.deadline) throw ABORT;
       const root = rootMoves[i]!;
-      const move = root.move;
-      if (!this.board.makeMove(move)) continue;
-      this.moveStack[0] = move;
+      if (!this.board.makeMove(root.move)) continue;
+      this.moveStack[0] = root.move;
       let score: number;
-      let fullWindow = false;
-      if (i < k) {
-        score = -this.negamax(depth - 1, -INF, INF, 1, true);
-        fullWindow = true;
+      let pv: number[] | null = null;
+      if (i === 0) {
+        score = -this.negamax(depth - 1, -beta, -alphaCur, 1, true);
+        pv = this.extractPv(root.move, 1);
       } else {
-        // Only moves that beat the current k-th best need an exact score.
-        let bound = -INF;
-        if (k === 1) {
-          for (let j = 0; j < i; j++) {
-            if (newScores[j]! > bound) bound = newScores[j]!;
-          }
-        } else {
-          const processed = Array.from(newScores.subarray(0, i)).sort((a, b) => b - a);
-          bound = processed[k - 1] ?? -INF;
+        score = -this.negamax(depth - 1, -alphaCur - 1, -alphaCur, 1, true);
+        if (score > alphaCur) {
+          score = -this.negamax(depth - 1, -beta, -alphaCur, 1, true);
+          pv = this.extractPv(root.move, 1);
         }
-        score = -this.negamax(depth - 1, -bound - 1, -bound, 1, true);
-        if (score > bound) {
-          this.board.unmakeMove();
-          if (!this.board.makeMove(move)) continue;
-          this.moveStack[0] = move;
-          score = -this.negamax(depth - 1, -INF, INF, 1, true);
-          fullWindow = true;
-        }
-      }
-      const pv: number[] = [move];
-      if (fullWindow) {
-        const length = this.pvLength[1] ?? 1;
-        for (let j = 1; j < length && j < 20; j++) {
-          const m = this.pvTable[MAX_PLY + j]!;
-          if (m) pv.push(m);
-        }
-      } else {
-        pv.push(...root.pv.slice(1));
       }
       this.board.unmakeMove();
-      newScores[i] = score;
-      newDepths[i] = depth;
-      if (fullWindow || pv.length > 1) newPvs[i] = pv;
+      if (score > bestScore) bestScore = score;
+      this.tmpScores[i] = score;
+      this.tmpPvs[i] = pv;
+      if (score > alphaCur) alphaCur = score;
+      if (alphaCur >= beta) break;
     }
-
-    // Every root move was searched; commit the new iteration atomically.
-    for (let i = 0; i < n; i++) {
-      const root = rootMoves[i]!;
-      if (newScores[i] === -INF) continue;
-      root.score = newScores[i]!;
-      root.depth = newDepths[i]!;
-      const pv = newPvs[i];
-      if (pv) root.pv = pv;
+    if (bestScore > alpha && bestScore < beta) {
+      for (let i = 0; i < n; i++) {
+        const root = rootMoves[i]!;
+        if (this.tmpScores[i] === -INF) continue;
+        root.score = this.tmpScores[i]!;
+        root.depth = depth;
+        const pv = this.tmpPvs[i];
+        if (pv) root.pv = pv;
+      }
     }
+    return { score: bestScore };
   }
 
-  private orderMoves(moves: number[], ttMove: number, ply: number): void {
+  /** MultiPV root search: pick the best remaining root move once per line. */
+  private searchRootMulti(depth: number, rootMoves: RootMove[]): number {
+    const n = rootMoves.length;
+    const k = Math.min(this.multiPv, n);
+    this.tmpScores.fill(-INF, 0, n);
+    this.tmpPvs.fill(null, 0, n);
+    this.tmpUsed.fill(0, 0, n);
+    let firstScore = 0;
+    for (let pvIdx = 0; pvIdx < k; pvIdx++) {
+      let alpha = -INF;
+      let bestIdx = -1;
+      let bestScore = -INF;
+      for (let i = 0; i < n; i++) {
+        if (this.tmpUsed[i]) continue;
+        if (this.completedDepth > 0 && performance.now() >= this.deadline) throw ABORT;
+        const root = rootMoves[i]!;
+        if (!this.board.makeMove(root.move)) continue;
+        this.moveStack[0] = root.move;
+        let score: number;
+        if (bestIdx < 0) {
+          score = -this.negamax(depth - 1, -INF, INF, 1, true);
+          if (score > bestScore) {
+            bestScore = score;
+            alpha = score;
+            bestIdx = i;
+            this.tmpPvs[i] = this.extractPv(root.move, 1);
+          }
+        } else {
+          const oldAlpha = alpha;
+          score = -this.negamax(depth - 1, -oldAlpha - 1, -oldAlpha, 1, true);
+          if (score > oldAlpha) {
+            score = -this.negamax(depth - 1, -INF, -oldAlpha, 1, true);
+            if (score > bestScore) {
+              bestScore = score;
+              alpha = score;
+              bestIdx = i;
+              this.tmpPvs[i] = this.extractPv(root.move, 1);
+            }
+          }
+        }
+        this.board.unmakeMove();
+        this.tmpScores[i] = score;
+      }
+      if (bestIdx < 0) break;
+      this.tmpUsed[bestIdx] = 1;
+      if (pvIdx === 0) firstScore = bestScore;
+    }
+    for (let i = 0; i < n; i++) {
+      const root = rootMoves[i]!;
+      if (this.tmpScores[i] === -INF) continue;
+      root.score = this.tmpScores[i]!;
+      root.depth = depth;
+      const pv = this.tmpPvs[i];
+      if (pv) root.pv = pv;
+    }
+    return firstScore;
+  }
+
+  /** Score moves at `offset`; the move loop selects the best remaining one on the fly. */
+  private scoreMoves(buf: Int32Array, offset: number, count: number, ttMove: number, ply: number): void {
+    const board = this.board;
+    const side = board.side;
     const killers0 = this.killers[ply * 2]!;
     const killers1 = this.killers[ply * 2 + 1]!;
     const prevMove = ply > 0 ? this.moveStack[ply - 1]! : 0;
     const counterMove = prevMove
-      ? this.counter[this.board.side * 16384 + ((moveFrom(prevMove) << 7) | moveTo(prevMove))]!
+      ? this.counter[side * 4096 + ((moveFrom(prevMove) << 6) | moveTo(prevMove))]!
       : 0;
-    const side = this.board.side;
-    const historyOffset = side * 16384;
-    for (let i = 0; i < moves.length; i++) {
-      const move = moves[i]!;
+    const histBase = side * 4096;
+    const scores = this.scoreBuf;
+    for (let i = 0; i < count; i++) {
+      const move = buf[offset + i]!;
       let score: number;
       if (move === ttMove) {
-        score = 10_000_000;
+        score = 1 << 30;
       } else if (moveFlags(move) & CAPTURE_FLAGS) {
-        score = 2_000_000 + this.captureScore(move);
+        score = (1 << 25) + this.captureScore(move);
       } else if (move === killers0) {
-        score = 1_500_000;
+        score = 1 << 24;
       } else if (move === killers1) {
-        score = 1_400_000;
+        score = (1 << 24) - 1;
       } else if (move === counterMove) {
-        score = 1_300_000;
+        score = 1 << 23;
       } else {
-        score = this.history[historyOffset + (moveFrom(move) << 7) + moveTo(move)]!;
+        score = this.history[histBase + (moveFrom(move) << 6) + moveTo(move)]!;
       }
-      this.moveScores[i] = score;
+      scores[offset + i] = score;
     }
-    this.sortByScore(moves);
+
   }
 
-  private orderCaptures(moves: number[]): void {
-    for (let i = 0; i < moves.length; i++) {
-      const move = moves[i]!;
-      let score = 0;
-      if (moveFlags(move) & CAPTURE_FLAGS) score = 1_000_000 + this.captureScore(move);
-      this.moveScores[i] = score;
-    }
-    this.sortByScore(moves);
-  }
-
-  /** Insertion sort: move lists are short and nearly ordered at internal nodes. */
-  private sortByScore(moves: number[]): void {
-    for (let i = 1; i < moves.length; i++) {
-      const move = moves[i]!;
-      const score = this.moveScores[i]!;
-      let j = i - 1;
-      while (j >= 0 && this.moveScores[j]! < score) {
-        moves[j + 1] = moves[j]!;
-        this.moveScores[j + 1] = this.moveScores[j]!;
-        j--;
+  /** Move the best-scoring remaining move in [at, end) to position `at`. */
+  private pickMove(buf: Int32Array, offset: number, at: number, end: number): void {
+    const scores = this.scoreBuf;
+    let bestJ = at;
+    let bestS = scores[offset + at]!;
+    for (let j = at + 1; j < end; j++) {
+      const s = scores[offset + j]!;
+      if (s > bestS) {
+        bestS = s;
+        bestJ = j;
       }
-      moves[j + 1] = move;
-      this.moveScores[j + 1] = score;
+    }
+    if (bestJ !== at) {
+      const tm = buf[offset + at]!;
+      const ts = scores[offset + at]!;
+      buf[offset + at] = buf[offset + bestJ]!;
+      buf[offset + bestJ] = tm;
+      scores[offset + at] = bestS;
+      scores[offset + bestJ] = ts;
     }
   }
 
@@ -640,14 +745,13 @@ export class HsSearch {
     canNull: boolean,
   ): number {
     this.nodes++;
-    if ((this.nodes & 1023) === 0 && performance.now() >= this.deadline) throw ABORT;
+    if ((this.nodes & 511) === 0 && performance.now() >= this.deadline) throw ABORT;
     const board = this.board;
-    if (ply >= MAX_PLY - 4) return evaluate(board);
-    if (ply > 0) {
-      if (board.isRepetition() || board.isDrawByRule()) return 0;
-    }
+    const pvNode = beta - alpha > 1;
+    if (ply >= MAX_PLY - 2) return evaluate(board);
+    if (ply > 0 && (board.isRepetition() || board.isDrawByRule())) return 0;
     const inCheck = board.inCheck();
-    if (inCheck && ply < 72) depth++;
+    if (inCheck && ply < 80) depth++;
     this.pvLength[ply] = ply;
     if (depth <= 0) return this.quiesce(alpha, beta, ply);
 
@@ -662,37 +766,23 @@ export class HsSearch {
       }
     }
 
-    const isPV = beta - alpha > 1;
     const staticEval = inCheck ? -INF : evaluate(board);
+    this.evalStack[ply] = staticEval;
+    const improving = !inCheck && ply >= 2 && staticEval > this.evalStack[ply - 2]!;
 
-    // Reverse futility pruning.
-    if (
-      !isPV &&
-      !inCheck &&
-      depth <= 5 &&
-      staticEval - 75 * depth >= beta &&
-      Math.abs(beta) < MATE_BOUND
-    ) {
-      return staticEval;
+    // Reverse futility pruning and razoring.
+    if (!pvNode && !inCheck && Math.abs(beta) < MATE_BOUND) {
+      if (depth <= 6 && staticEval - 80 * depth >= beta) return staticEval;
+      if (depth <= 2 && staticEval + 260 * depth <= alpha) {
+        const q = this.quiesce(alpha, beta, ply);
+        if (q <= alpha) return q;
+      }
     }
 
-    // Razoring: at low depth a static deficit this large is checked with the
-    // quiescence search instead of a full search.
-    if (
-      !isPV &&
-      !inCheck &&
-      depth <= 2 &&
-      staticEval + 250 * depth <= alpha &&
-      Math.abs(alpha) < MATE_BOUND
-    ) {
-      const q = this.quiesce(alpha, beta, ply);
-      if (q <= alpha) return q;
-    }
-
-    // Null-move pruning, never in check or in a pure pawn ending.
+    // Null-move pruning, never in check or without non-pawn material.
     if (
       canNull &&
-      !isPV &&
+      !pvNode &&
       !inCheck &&
       depth >= 3 &&
       staticEval >= beta &&
@@ -707,52 +797,40 @@ export class HsSearch {
       if (score >= beta) return score >= MATE_BOUND ? beta : score;
     }
 
-    const moves = board.generateMoves(false);
-    this.orderMoves(moves, ttMove, ply);
+    const offset = ply * 256;
+    const moves = this.moveBuf;
+    const count = board.genMoves(moves, offset, false);
+    this.scoreMoves(moves, offset, count, ttMove, ply);
+
     let bestScore = -INF;
     let bestMove = 0;
     let legal = 0;
     let quietTried = 0;
     let flag = TT_UPPER;
     const prevMove = ply > 0 ? this.moveStack[ply - 1]! : 0;
+    const futilityBase = staticEval + 100 * depth + 60;
+    const lmpLimit = 3 + depth * depth + (improving ? 3 : 0);
 
-    for (let i = 0; i < moves.length; i++) {
-      const move = moves[i]!;
+    for (let mi = 0; mi < count; mi++) {
+      this.pickMove(moves, offset, mi, count);
+      const move = moves[offset + mi]!;
       const flags = moveFlags(move);
       const isQuiet = (flags & CAPTURE_FLAGS) === 0;
+      const isCapture = (flags & (FLAG_CAPTURE | FLAG_EP)) !== 0;
 
-      // Futility pruning for quiet moves: if the static score is far below
-      // alpha, a quiet move at low depth cannot catch up in one move.
+      if (isQuiet && !pvNode && !inCheck && legal >= 1 && Math.abs(alpha) < MATE_BOUND) {
+        // Futility pruning.
+        if (depth <= 5 && futilityBase <= alpha) continue;
+        // Late move pruning.
+        if (depth <= 4 && quietTried >= lmpLimit) continue;
+      }
+      // Static exchange pruning for losing captures at low depth.
       if (
-        isQuiet &&
-        !isPV &&
+        isCapture &&
+        !pvNode &&
         !inCheck &&
         legal >= 1 &&
-        depth <= 4 &&
-        staticEval + 110 * depth + 50 <= alpha &&
-        Math.abs(alpha) < MATE_BOUND
-      ) {
-        continue;
-      }
-      // Late move pruning: quiet moves searched late at low depth are skipped.
-      if (
-        isQuiet &&
-        !isPV &&
-        !inCheck &&
-        depth <= 4 &&
-        quietTried >= 3 + depth * depth &&
-        Math.abs(alpha) < MATE_BOUND
-      ) {
-        continue;
-      }
-      // Losing captures are skipped at shallow non-PV nodes once a move has
-      // been tried; deeper searches still check them for tactical shots.
-      if (
-        !isQuiet &&
-        !isPV &&
-        !inCheck &&
-        legal >= 1 &&
-        depth <= 3 &&
+        depth <= 5 &&
         !(flags & FLAG_PROMO) &&
         Math.abs(alpha) < MATE_BOUND &&
         isLosingCapture(board, move)
@@ -764,19 +842,20 @@ export class HsSearch {
       legal++;
       if (isQuiet) quietTried++;
       this.moveStack[ply] = move;
+      const givesCheck = board.inCheck();
       let score: number;
       if (legal === 1) {
         score = -this.negamax(depth - 1, -beta, -alpha, ply + 1, true);
       } else {
         let reduction = 0;
-        if (depth >= 3 && legal > 2 && isQuiet && !inCheck && !board.inCheck()) {
-          // Logarithmic late move reduction: later quiet moves at higher
-          // depth get a bigger cut. PV moves are reduced one ply less.
-          reduction = Math.floor(0.5 + (Math.log(depth) * Math.log(legal)) / 2);
-          if (isPV) reduction--;
+        if (depth >= 3 && legal >= 3 && isQuiet && !inCheck && !givesCheck) {
+          reduction = LMR_TABLE[(Math.min(depth, 63) << 6) | Math.min(legal, 63)]!;
+          if (pvNode) reduction = Math.max(0, reduction - 1);
+          if (!improving) reduction++;
+          const hidx = board.side * 4096 + (moveFrom(move) << 6) + moveTo(move);
+          if (this.history[hidx]! > 20000) reduction--;
           if (reduction < 0) reduction = 0;
-          const maxReduction = depth - 2;
-          if (reduction > maxReduction) reduction = maxReduction;
+          if (reduction > depth - 2) reduction = depth - 2;
         }
         score = -this.negamax(depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, true);
         if (score > alpha && reduction > 0) {
@@ -788,14 +867,6 @@ export class HsSearch {
       }
       board.unmakeMove();
 
-      // Quiet moves that fail low are less likely to be good later; lower
-      // their history score so they sort behind moves that worked.
-      if (isQuiet && score <= alpha) {
-        const hidx = board.side * 16384 + (moveFrom(move) << 7) + moveTo(move);
-        const value = this.history[hidx]! - depth;
-        this.history[hidx] = value > 0 ? value : 0;
-      }
-
       if (score > bestScore) {
         bestScore = score;
         bestMove = move;
@@ -803,31 +874,33 @@ export class HsSearch {
       if (score > alpha) {
         alpha = score;
         flag = TT_EXACT;
-        // Store the principal variation from this node.
         this.pvTable[ply * MAX_PLY + ply] = move;
         const childLength = this.pvLength[ply + 1] ?? ply + 1;
         for (let j = ply + 1; j < childLength && j < MAX_PLY; j++) {
           this.pvTable[ply * MAX_PLY + j] = this.pvTable[(ply + 1) * MAX_PLY + j]!;
         }
         this.pvLength[ply] = childLength;
-      }
-      if (alpha >= beta) {
-        flag = TT_LOWER;
-        if (isQuiet) {
-          const k0 = this.killers[ply * 2]!;
-          if (k0 !== move) {
-            this.killers[ply * 2 + 1] = k0;
-            this.killers[ply * 2] = move;
+        if (alpha >= beta) {
+          flag = TT_LOWER;
+          if (isQuiet) {
+            const k0 = this.killers[ply * 2]!;
+            if (k0 !== move) {
+              this.killers[ply * 2 + 1] = k0;
+              this.killers[ply * 2] = move;
+            }
+            const hidx = board.side * 4096 + (moveFrom(move) << 6) + moveTo(move);
+            const value = this.history[hidx]! + depth * depth;
+            this.history[hidx] = value > 400_000 ? 400_000 : value;
+            if (prevMove) {
+              this.counter[board.side * 4096 + ((moveFrom(prevMove) << 6) | moveTo(prevMove))] = move;
+            }
           }
-          const idx = board.side * 16384 + (moveFrom(move) << 7) + moveTo(move);
-          const bonus = depth * depth;
-          const value = this.history[idx]! + bonus;
-          this.history[idx] = value > 500_000 ? 500_000 : value;
+          break;
         }
-        if (prevMove) {
-          this.counter[board.side * 16384 + ((moveFrom(prevMove) << 7) | moveTo(prevMove))] = move;
-        }
-        break;
+      } else if (isQuiet) {
+        const hidx = board.side * 4096 + (moveFrom(move) << 6) + moveTo(move);
+        const value = this.history[hidx]! - depth * depth;
+        this.history[hidx] = value < -200_000 ? -200_000 : value;
       }
     }
 
@@ -835,57 +908,82 @@ export class HsSearch {
       return inCheck ? -MATE + ply : 0;
     }
 
-    if (!(flag === TT_EXACT && bestMove === 0)) {
-      tt.store(board.hashLo, board.hashHi, depth, bestScore, flag, bestMove, ply);
-    }
+    tt.store(board.hashLo, board.hashHi, depth, bestScore, flag, bestMove, ply);
     return bestScore;
   }
 
   private quiesce(alpha: number, beta: number, ply: number): number {
     this.nodes++;
-    if ((this.nodes & 1023) === 0 && performance.now() >= this.deadline) throw ABORT;
+    if ((this.nodes & 511) === 0 && performance.now() >= this.deadline) throw ABORT;
     const board = this.board;
     if (ply >= MAX_PLY - 2) return evaluate(board);
     if (board.isRepetition() || board.isDrawByRule()) return 0;
+    this.pvLength[ply] = ply;
+    const alphaOrig = alpha;
     const inCheck = board.inCheck();
-    let bestScore = -INF;
-    let moves: number[];
 
+    let ttMove = 0;
+    if (this.tt.probe(board.hashLo, board.hashHi, ply)) {
+      ttMove = this.tt.move;
+      if (this.tt.flag === TT_EXACT) return this.tt.score;
+      if (this.tt.flag === TT_LOWER && this.tt.score >= beta) return this.tt.score;
+      if (this.tt.flag === TT_UPPER && this.tt.score <= alpha) return this.tt.score;
+    }
+
+    const offset = ply * 256;
+    const moves = this.moveBuf;
+    let count: number;
+    let bestScore: number;
     if (inCheck) {
-      moves = board.generateMoves(false);
-      this.orderMoves(moves, 0, ply);
+      count = board.genMoves(moves, offset, false);
+      this.scoreMoves(moves, offset, count, ttMove, ply);
+      bestScore = -INF;
     } else {
       const standPat = evaluate(board);
-      if (standPat >= beta) return standPat;
+      if (standPat >= beta) {
+        this.tt.store(board.hashLo, board.hashHi, 0, standPat, TT_LOWER, ttMove, ply);
+        return standPat;
+      }
       if (standPat > alpha) alpha = standPat;
       bestScore = standPat;
-      // Delta pruning: even a winning capture cannot lift the score enough.
-      if (standPat + 1000 < alpha) return alpha;
-      moves = board.generateMoves(true);
-      this.orderCaptures(moves);
+      if (standPat + 950 < alpha) return standPat;
+      count = board.genMoves(moves, offset, true);
+      this.scoreMoves(moves, offset, count, ttMove, ply);
     }
 
     let legal = 0;
-    for (let i = 0; i < moves.length; i++) {
-      const move = moves[i]!;
+    let bestMove = 0;
+    for (let mi = 0; mi < count; mi++) {
+      this.pickMove(moves, offset, mi, count);
+      const move = moves[offset + mi]!;
       const flags = moveFlags(move);
       if (!inCheck) {
-        // Skip clearly losing captures when far below alpha (simple delta).
-        const victim = flags & FLAG_EP ? PAWN : typeOf(board.board[moveTo(move)]!);
-        if (!(flags & FLAG_PROMO) && bestScore + PIECE_VALUE[victim]! + 180 < alpha) continue;
-        if (isLosingCapture(board, move)) continue;
+        if (!(flags & FLAG_PROMO)) {
+          const victim = flags & FLAG_EP ? PAWN : typeOf(board.board[moveTo(move)]!);
+          if (bestScore + PIECE_VALUE[victim]! + 160 < alpha) continue;
+        }
+        if (seeCapture(board, move) < 0) continue;
       }
       if (!board.makeMove(move)) continue;
       legal++;
       this.moveStack[ply] = move;
       const score = -this.quiesce(-beta, -alpha, ply + 1);
       board.unmakeMove();
-      if (score > bestScore) bestScore = score;
-      if (score > alpha) alpha = score;
-      if (alpha >= beta) break;
+      if (score > bestScore) {
+        bestScore = score;
+        bestMove = move;
+      }
+      if (score > alpha) {
+        alpha = score;
+        this.pvTable[ply * MAX_PLY + ply] = move;
+        this.pvLength[ply] = ply + 1;
+        if (alpha >= beta) break;
+      }
     }
 
     if (inCheck && legal === 0) return -MATE + ply;
+    const flag = bestScore >= beta ? TT_LOWER : bestScore > alphaOrig ? TT_EXACT : TT_UPPER;
+    this.tt.store(board.hashLo, board.hashHi, 0, bestScore, flag, bestMove, ply);
     return bestScore;
   }
 }
