@@ -9,6 +9,7 @@
 // Scores are centipawns. Internally `mg` and `eg` are white minus black; the
 // result is returned from the side-to-move perspective.
 
+import { nnueActive, nnueEvaluate } from "./nnue";
 import {
   BISHOP,
   BLACK,
@@ -162,7 +163,7 @@ function popcnt(x: number): number {
 }
 
 function pop2(lo: number, hi: number): number {
-  return popcnt(lo) + popcnt(hi);
+  return POP16[lo & 0xffff]! + POP16[(lo >>> 16) & 0xffff]! + POP16[hi & 0xffff]! + POP16[(hi >>> 16) & 0xffff]!;
 }
 
 function kingDanger(units: number): number {
@@ -172,7 +173,16 @@ function kingDanger(units: number): number {
   return d;
 }
 
+/** Evaluation used by search: NNUE when enabled with a valid model, classical otherwise. */
 export function evaluate(board: Board): number {
+  if (nnueActive()) {
+    const score = nnueEvaluate(board);
+    if (score !== null) return score;
+  }
+  return evaluateClassical(board);
+}
+
+export function evaluateClassical(board: Board): number {
   const bbLo = board.bbLo;
   const bbHi = board.bbHi;
   let mg = board.mgPsq;

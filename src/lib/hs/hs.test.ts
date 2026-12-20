@@ -1,5 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { Board, START_FEN, moveToUci } from "./board";
+import { evaluate, evaluateClassical } from "./eval";
+import {
+  decodeNnueModel,
+  getNnueModel,
+  installNnueModel,
+  nnueActive,
+  nnueStatus,
+  setNnueEnabled,
+} from "./nnue";
+import { NNUE_MODEL_B64, NNUE_MODEL_META } from "./nnue_weights";
 import { searchPosition, seeCapture } from "./search";
 
 function perft(board: Board, depth: number): number {
@@ -54,6 +64,257 @@ describe("HS Engine board and move generation", () => {
     board.setPosition(finalFen, { initialFen: START_FEN, moves });
     // After Nf3 Nf6 Ng1 Ng8 the starting position has occurred twice.
     expect(board.isRepetition()).toBe(true);
+  });
+
+  it("matches deeper perft counts", () => {
+    expect(perft(new Board(START_FEN), 4)).toBe(197281);
+    expect(perft(new Board("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"), 3)).toBe(97862);
+    expect(perft(new Board("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1"), 3)).toBe(9467);
+    expect(perft(new Board("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8"), 3)).toBe(62379);
+  });
+
+  it("plays and unmakes en passant, promotions and castling with exact restore", () => {
+    const ep = new Board("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3");
+    const epBefore = ep.fen();
+    const epHash = [ep.hashLo, ep.hashHi];
+    const epMove = ep.legalMoves().find((m) => moveToUci(m) === "e5d6");
+    expect(epMove).toBeDefined();
+    expect(ep.makeMove(epMove!)).toBe(true);
+    expect(ep.board[35]).toBe(0); // d5 pawn removed
+    ep.unmakeMove();
+    expect(ep.fen()).toBe(epBefore);
+    expect([ep.hashLo, ep.hashHi]).toEqual(epHash);
+
+    const promo = new Board("4k3/P7/8/8/8/8/8/4K3 w - - 0 1");
+    const promoBefore = promo.fen();
+    const promoMove = promo.legalMoves().find((m) => moveToUci(m) === "a7a8n");
+    expect(promoMove).toBeDefined();
+    expect(promo.makeMove(promoMove!)).toBe(true);
+    expect(promo.fen().startsWith("N3k3/")).toBe(true);
+    promo.unmakeMove();
+    expect(promo.fen()).toBe(promoBefore);
+
+    const castle = new Board("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1");
+    const castleBefore = castle.fen();
+    const castleMove = castle.legalMoves().find((m) => moveToUci(m) === "e1g1");
+    expect(castleMove).toBeDefined();
+    expect(castle.makeMove(castleMove!)).toBe(true);
+    expect(castle.fen().split(" ")[0]).toBe("r3k2r/8/8/8/8/8/8/R4RK1");
+    expect(castle.legalMoves().map(moveToUci)).not.toContain("e8g8");
+    castle.unmakeMove();
+    expect(castle.fen()).toBe(castleBefore);
+  });
+
+  it("keeps the incremental Zobrist hash equal to a full recompute through a game", () => {
+    const board = new Board(START_FEN);
+    const rng = (() => {
+      let s = 987654321;
+      return () => {
+        s = (Math.imul(s, 1103515245) + 12345) & 0x7fffffff;
+        return s / 0x80000000;
+      };
+    })();
+    const hashes: number[][] = [];
+    for (let ply = 0; ply < 30; ply++) {
+      const legal = board.legalMoves();
+      if (!legal.length) break;
+      let move = legal[Math.floor(rng() * legal.length)]!;
+      let ok = board.makeMove(move);
+      if (!ok) {
+        // Try another until one is legal.
+        for (const alt of legal) {
+          if (alt !== move && board.makeMove(alt)) {
+            move = alt;
+            ok = true;
+            break;
+          }
+        }
+      }
+      if (!ok) break;
+      hashes.push([board.hashLo, board.hashHi]);
+      const incremental = [board.hashLo, board.hashHi];
+      board.computeHash();
+      expect([board.hashLo, board.hashHi]).toEqual(incremental);
+      // Re-apply incremental state for the remaining test (computeHash is identical).
+      expect(hashes.length).toBe(ply + 1);
+    }
+    expect(hashes.length).toBeGreaterThan(10);
+    while (board.histPly > 0) board.unmakeMove();
+    expect(board.fen()).toBe(START_FEN);
+    expect([board.hashLo, board.hashHi]).toEqual([new Board(START_FEN).hashLo, new Board(START_FEN).hashHi]);
+  });
+
+  it("detects repetition, the fifty-move rule and insufficient material", () => {
+    const board = new Board(START_FEN);
+    const seq = ["g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6", "f3g1", "f6g8"];
+    for (const uci of seq) {
+      const move = board.legalMoves().find((m) => moveToUci(m) === uci)!;
+      expect(board.makeMove(move)).toBe(true);
+    }
+    expect(board.isRepetition()).toBe(true);
+    expect(new Board("8/8/8/8/8/8/R3K3/4k3 w - - 100 80").isDrawByRule()).toBe(true);
+    expect(new Board("8/8/8/8/8/8/R3K3/4k3 w - - 99 80").isDrawByRule()).toBe(false);
+    expect(new Board("8/8/8/8/8/8/4K3/4k3 w - - 0 1").isInsufficientMaterial()).toBe(true);
+    expect(new Board("8/8/8/8/8/8/4K3/4k1B1 w - - 0 1").isInsufficientMaterial()).toBe(true);
+    expect(new Board("8/8/8/8/8/8/4K3/4k1N1 w - - 0 1").isInsufficientMaterial()).toBe(true);
+    expect(new Board("8/8/8/8/8/8/4K3/4k1R1 w - - 0 1").isInsufficientMaterial()).toBe(false);
+    expect(new Board("8/8/8/8/8/8/4K3/3bk1N1 w - - 0 1").isInsufficientMaterial()).toBe(false);
+  });
+});
+
+describe("HS Engine evaluation", () => {
+  it("is near zero at the start and rewards a free queen", () => {
+    const start = new Board(START_FEN);
+    expect(Math.abs(evaluateClassical(start))).toBeLessThanOrEqual(30);
+    const upQueen = new Board("4k3/8/8/8/8/8/8/3QK3 w - - 0 1");
+    expect(evaluateClassical(upQueen)).toBeGreaterThan(500);
+    const downQueen = new Board("4k3/8/8/8/8/8/8/3QK3 b - - 0 1");
+    expect(evaluateClassical(downQueen)).toBeLessThan(-500);
+  });
+
+  it("prefers having the move slightly (tempo)", () => {
+    const w = new Board("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 3 3");
+    const b = new Board("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3");
+    expect(evaluateClassical(w)).toBeGreaterThan(0);
+    expect(evaluateClassical(b)).toBeLessThan(0);
+  });
+});
+
+describe("HS Engine NNUE subsystem", () => {
+  it("loads the bundled model and rejects corrupted variants", () => {
+    const model = getNnueModel();
+    expect(model).not.toBeNull();
+    expect(model!.version).toBe(1);
+    expect(model!.hidden).toBe(NNUE_MODEL_META.hidden);
+    expect(model!.w1.length).toBe(768 * model!.hidden);
+    expect(model!.w2.length).toBe(model!.hidden);
+    expect(decodeNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 }).model).not.toBeNull();
+    const flipped = (NNUE_MODEL_B64[4] === "A" ? "B" : "A") + NNUE_MODEL_B64.slice(1);
+    expect(decodeNnueModel({ meta: NNUE_MODEL_META, b64: flipped }).model).toBeNull();
+    expect(decodeNnueModel({ meta: { ...NNUE_MODEL_META, version: 9 }, b64: NNUE_MODEL_B64 }).model).toBeNull();
+  });
+
+  it("keeps incremental accumulators equal to a full refresh and is antisymmetric", () => {
+    setNnueEnabled(true);
+    try {
+      expect(nnueActive()).toBe(true);
+      const fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1";
+      const board = new Board(fen);
+      board.refreshAcc();
+      expect(board.checkAcc()).toBe(0);
+      const rng = (() => {
+        let s = 424242;
+        return () => {
+          s = (Math.imul(s, 1103515245) + 12345) & 0x7fffffff;
+          return s / 0x80000000;
+        };
+      })();
+      let made = 0;
+      for (let ply = 0; ply < 24; ply++) {
+        const legal = board.legalMoves();
+        if (!legal.length) break;
+        let ok = false;
+        for (let tries = 0; tries < legal.length && !ok; tries++) {
+          const mv = legal[Math.floor(rng() * legal.length)]!;
+          ok = board.makeMove(mv);
+        }
+        if (!ok) break;
+        made++;
+        expect(board.checkAcc()).toBe(0);
+        if (ply % 5 === 2) {
+          board.makeNull();
+          board.unmakeNull();
+          expect(board.checkAcc()).toBe(0);
+        }
+      }
+      expect(made).toBeGreaterThan(5);
+      while (board.histPly > 0) {
+        board.unmakeMove();
+        expect(board.checkAcc()).toBe(0);
+      }
+      expect(board.fen()).toBe(fen);
+      // Antisymmetry: same placement with the other side to move gives the negated score.
+      const w = new Board("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 3 3");
+      const b = new Board("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3");
+      w.refreshAcc();
+      b.refreshAcc();
+      expect(evaluate(w)).toBe(-evaluate(b));
+    } finally {
+      setNnueEnabled(false);
+    }
+  });
+
+  it("falls back to classical evaluation when the model is invalid", () => {
+    const board = new Board("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 3 3");
+    expect(installNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64.slice(0, -6) + "AAAA==" })).toBe(false);
+    setNnueEnabled(true);
+    try {
+      expect(nnueActive()).toBe(false);
+      expect(nnueStatus().reason).not.toBe("ok");
+      board.refreshAcc();
+      expect(evaluate(board)).toBe(evaluateClassical(board));
+    } finally {
+      setNnueEnabled(false);
+      expect(installNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 })).toBe(true);
+    }
+  });
+
+  it("refreshes stale accumulators when NNUE is enabled after the board was built", () => {
+    setNnueEnabled(false);
+    const fen = "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 3 3";
+    const board = new Board(fen);
+    board.refreshAcc(); // while disabled the accumulators are marked stale
+    setNnueEnabled(true);
+    try {
+      const viaEvaluate = evaluate(board);
+      const fresh = new Board(fen);
+      fresh.refreshAcc();
+      expect(viaEvaluate).toBe(evaluate(fresh));
+      expect(board.accGen).toBeGreaterThanOrEqual(0);
+      expect(board.checkAcc()).toBe(0);
+      const before = board.fen();
+      const mv = board.legalMoves()[0]!;
+      expect(board.makeMove(mv)).toBe(true);
+      expect(board.checkAcc()).toBe(0);
+      board.unmakeMove();
+      expect(board.fen()).toBe(before);
+      expect(board.checkAcc()).toBe(0);
+      expect(evaluate(board)).toBe(viaEvaluate);
+    } finally {
+      setNnueEnabled(false);
+    }
+  });
+
+  it("refreshes stale accumulators after the model is swapped", () => {
+    setNnueEnabled(true);
+    try {
+      const fen = "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 3 3";
+      const board = new Board(fen);
+      expect(board.checkAcc()).toBe(0);
+      const before = evaluate(board);
+      // Re-install the same model: generation bumps and the old accumulators become stale.
+      expect(installNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 })).toBe(true);
+      expect(evaluate(board)).toBe(before);
+      expect(board.checkAcc()).toBe(0);
+    } finally {
+      setNnueEnabled(false);
+    }
+  });
+
+  it("can be enabled for a search and returns a legal move", () => {
+    try {
+      const res = searchPosition("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1", {
+        movetime: 800,
+        depth: 4,
+        multipv: 1,
+        fresh: true,
+        nnue: true,
+      });
+      expect(res.bestMove).toBe("a1a8");
+      expect(res.candidates[0]?.mate).toBe(1);
+    } finally {
+      setNnueEnabled(false);
+    }
   });
 });
 
@@ -134,6 +395,34 @@ describe("HS Engine search", () => {
       multipv: 1,
     });
     expect(stale.bestMove).toBe("");
+  });
+});
+
+describe("HS Engine Web Worker protocol", () => {
+  it("answers ping and search messages with the expected replies", async () => {
+    const posted: { id: number; type: string; result?: { bestMove: string; candidates: unknown[] } }[] = [];
+    const fakeScope: Record<string, unknown> = { postMessage: (msg: (typeof posted)[number]) => posted.push(msg) };
+    (globalThis as Record<string, unknown>)["self"] = fakeScope;
+    try {
+      await import("./worker");
+      expect(typeof fakeScope["onmessage"]).toBe("function");
+      const onmessage = fakeScope["onmessage"] as (event: { data: unknown }) => void;
+      onmessage({ data: { id: 7, type: "ping" } });
+      expect(posted[0]).toMatchObject({ id: 7, type: "ready" });
+      onmessage({
+        data: {
+          id: 8,
+          type: "search",
+          fen: "6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1",
+          options: { movetime: 500, depth: 4, multipv: 1, fresh: true },
+        },
+      });
+      const result = posted.find((m) => m.id === 8 && m.type === "result");
+      expect(result?.result?.bestMove).toBe("a1a8");
+      expect(result?.result?.candidates.length).toBeGreaterThan(0);
+    } finally {
+      delete (globalThis as Record<string, unknown>)["self"];
+    }
   });
 });
 
