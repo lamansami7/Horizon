@@ -1,6 +1,6 @@
 # HS Engine — project notes for agents
 
-Goal: make HS Engine as strong as possible and beat the full-strength, latest Stockfish at chess. This repo is for maximum playing strength only. Do not make moves look human. Do not use the Maia model. Use our own engine code only. Do not copy Stockfish code.
+Goal: make HS Engine as strong as possible and beat the full-strength, latest Stockfish at chess. This repo is for maximum playing strength only. Do not make moves look human. Do not use the Maia model. Use our own engine code only. Do not copy Stockfish code. Human-like play (move sampling, the Maia-2 model, level windows and slips) lives in the separate chess-bot app. Do not add it here.
 
 ## Rules
 

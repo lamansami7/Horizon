@@ -2,6 +2,8 @@
 
 HS Engine is an original chess engine written from scratch in TypeScript. It has its own board, move rules, position scoring and search. The goal of this repo is to make it as strong as possible and beat the full-strength Stockfish. No Stockfish code is used or copied. All engine code is our own.
 
+This repo is for maximum playing strength only. The engine must play like a chess engine, not like a person. Human-like play (move sampling, the Maia model, level windows and slips) belongs to the separate chess-bot app and must not be added here.
+
 ## Status
 
 HS Engine does not beat full-strength Stockfish yet. Work is in progress.
@@ -94,6 +96,7 @@ The printed score is for the current engine. Save the baseline before you change
 ## Rules for engine work
 
 - All engine code must be our own. Never copy code from Stockfish or other engines.
+- Maximum playing strength only. Do not make moves look human. Do not add the Maia model or a human-move layer.
 - Change one thing at a time. Measure every change with real games (A/B and/or against Stockfish). Keep logs in `.anchors/`. If a change makes the engine weaker, remove it.
 - Do not commit or push unless the user asks.
 - Keep the engine able to run in a browser (TypeScript, Web Worker).
