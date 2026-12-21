@@ -17,6 +17,62 @@ on top of commit `c97ac31`, not merged into `main`.
   Node v24.22.1. The VM is shared and its speed varies by 5-25% depending on
   other load; the final matches and benchmarks ran while it was quiet.
 
+## NNUE 2.0 round (December 21, 2026)
+
+This round reworked the optional NNUE evaluation, its training pipeline, its
+validation and its bundled model. It sits on top of the audit round (commit
+`f81ed3a`). The work is on branch `freebuff/05bf43e05a2bf3d2b46bc13d` and is not
+merged into `main`. Full NNUE reports: [NNUE_AUDIT.md](NNUE_AUDIT.md),
+[NNUE_ARCHITECTURE.md](NNUE_ARCHITECTURE.md),
+[NNUE_TRAINING_REPORT.md](NNUE_TRAINING_REPORT.md),
+[NNUE_BENCHMARKS.md](NNUE_BENCHMARKS.md),
+[NNUE_MATCH_RESULTS.md](NNUE_MATCH_RESULTS.md).
+
+| # | Measurement | Result | Uncertainty (1 SE) |
+| - | ----------- | ------ | ------------------ |
+| 1 | New NNUE blend 0.5 vs old bundled NNUE (100 ms, 48 games) | **34.5/48 = 71.9%**, 22-25-1 | ±6.5% |
+| 2 | New NNUE blend 0.5 vs classical (fixed depth 6, 48 games) | **27.5/48 = 57.3%**, 14-27-7 | ±7.1% |
+| 3 | New NNUE blend 0.5 vs classical (100 ms, 48 games) | **20.5/48 = 42.7%**, 4-33-11 | ±7.1% |
+| 4 | New NNUE pure vs old bundled NNUE (fixed depth 6, 48 games) | **15.5/48 = 32.3%**, 4-23-21 | ±6.8% |
+| 5 | Residual NNUE vs classical (fixed depth 6, 48 games) | **19/48 = 39.6%**, 8-22-18 | ±7.1% |
+| 6 | Holdout RMSE vs Stockfish 19 static (16,456 positions) | **200.61 pure, 196.9 blend 0.5** (classical 214.28, old bundled 220.49) | — |
+| 7 | Speed, new bundled model vs classical (depth 8) | **0.64-0.67x NPS** (old bundled 0.43x) | VM noise 5-25% |
+| 8 | Typecheck, tests, verify, perft, benchmark, NNUE validation | **pass**, **52/52**, **pass**, **pass**, **pass**, **pass** | — |
+
+What changed:
+
+- **Runtime (`nnue.ts`, `board.ts`, `eval.ts`, tests):** version 3 models
+  (16 or 64 own-king buckets; versions 1 and 2 still load), accumulator stride
+  equal to hidden size, undo slots `2 * hidden`, exact 2^18 NNUE evaluation
+  cache (3 MiB, cleared on install), residual models (`classical + scale *
+  network`), model metadata can carry a recommended default `blend`, and
+  `nnueStatus()` reports version, buckets, hidden, blend and residual scale.
+  Classical stays the default evaluation.
+- **Data and training (`nnue-core.mjs`, `nnue-train.mjs`, `nnue-export.mjs`):**
+  403,504 Stockfish 19 static-evaluation labels and 368,996 depth-8 search
+  labels; mirror augmentation, Huber loss, balanced-position sample weights,
+  early stopping, selectable validation metric, band metrics, dataset
+  statistics, extra model metadata. New development helpers: Stockfish label
+  and data scripts, two-process match server and runner (`nnue-sf-label.mjs`,
+  `nnue-sf-data.mjs`, `nnue-engine-server.mjs`, `nnue-match.mjs`).
+- **Bundled model:** `hs-nnue-v4-static-b6-h32` (version 2, 6 king buckets,
+  hidden 32, 147,488 int8 weights, 196,652 base64 chars, checksum 3539831071,
+  Stockfish 19 static labels, 352,144 training samples, metadata default
+  `blend: 0.5`). It replaces `hs-nnue-v3-distill-h128`.
+- **Result:** the new configuration beats the old bundled NNUE clearly
+  (71.9%) and beats classical at equal depth (57.3%) because it is more
+  accurate against the strong external evaluation. It still loses to
+  classical at 100 ms (42.7%) because accumulator updates make it about 0.5x
+  as fast and it searches about 1.7 plies less deep. Pure static-label NNUE
+  plays worse than the old bundled model at equal depth (32.3%), so the blend
+  is the default NNUE configuration. Classical remains the engine default.
+- **Checks:** `bun scripts/nnue-validate.mjs --val .anchors/nnue2/data/holdout-static.jsonl --run-dir .anchors/nnue2/run-static-b6-h32`
+  passes all checks (see NNUE_BENCHMARKS.md); `bun run typecheck`,
+  `bun run test` (52/52), `bun run verify`, `bun run perft` and
+  `bun run benchmark` pass.
+
+The rest of this report is the earlier audit round and is kept for history.
+
 ## 1. Summary
 
 | # | Measurement | Result | Uncertainty (1 SE) |
