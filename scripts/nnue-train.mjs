@@ -21,6 +21,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path";
 import {
   NNUE_INPUTS,
+  NNUE_BUCKET_COUNT,
   NNUE_QA,
   NNUE_QB,
   clampAct,
@@ -44,6 +45,10 @@ if (!dataFiles.length) {
   process.exit(1);
 }
 const hidden = Number(arg("hidden", 64));
+const buckets = Number(arg("buckets", 1));
+if (buckets !== 1 && buckets !== NNUE_BUCKET_COUNT) {
+  throw new Error(`buckets must be 1 or ${NNUE_BUCKET_COUNT}`);
+}
 const epochs = Number(arg("epochs", 20));
 const batchSize = Number(arg("batch", 256));
 const lr0 = Number(arg("lr", 0.002));
@@ -90,7 +95,7 @@ const readSamples = (files) => {
         continue;
       }
       try {
-        const fs = featuresFromFen(rec.fen);
+        const fs = featuresFromFen(rec.fen, buckets);
         const side = rec.fen.trim().split(/\s+/)[1] !== "b";
         out.push({
           fen: rec.fen,
@@ -164,7 +169,7 @@ if (leak) {
 if (maxSamples > 0 && trainAll.length > maxSamples) trainAll = trainAll.slice(0, maxSamples);
 
 log(
-  `data files=${dataFiles.length} raw=${raw.samples.length} bad=${raw.bad} outliers=${raw.outliers} dupes=${dupes} kept=${deduped.length} ` +
+  `data files=${dataFiles.length} buckets=${buckets} raw=${raw.samples.length} bad=${raw.bad} outliers=${raw.outliers} dupes=${dupes} kept=${deduped.length} ` +
     `groups=${groupIds.length} valGroups=${nValGroups} train=${trainAll.length} val=${valAll.length} crossSplitDupesMoved=${leak}`,
 );
 // Write the exact splits used (reproducibility).
@@ -176,7 +181,7 @@ const writeSplit = (path, arr) => {
 };
 writeSplit(join(outDir, "train.jsonl"), trainAll);
 writeSplit(join(outDir, "val.jsonl"), valAll);
-const config = { hidden, epochs, batchSize, lr0, seed, valFrac, scoreCap, maxSamples, name, dataFiles };
+const config = { hidden, buckets, epochs, batchSize, lr0, seed, valFrac, scoreCap, maxSamples, name, dataFiles };
 writeFileSync(join(outDir, "config.json"), JSON.stringify(config, null, 2));
 
 /* --------------------------- dataset to arrays -------------------------- */
@@ -221,7 +226,7 @@ function gauss() {
   return r * Math.cos(2 * Math.PI * v);
 }
 
-const P1 = NNUE_INPUTS * hidden;
+const P1 = NNUE_INPUTS * buckets * hidden;
 const P2 = hidden;
 const w1 = new Float32Array(P1);
 const w2 = new Float32Array(P2);
@@ -440,10 +445,11 @@ for (let j = 0; j < P2; j++) w2[j] = bestW2[j];
 const quant = quantize(w1, w2, hidden);
 const valFloat = evaluateSplit(val, false);
 const valInt = evaluateSplit(val, true, quant.w1q, quant.w2q);
-const encoded = encodeModel({ w1q: quant.w1q, w2q: quant.w2q, hidden, name });
+const encoded = encodeModel({ w1q: quant.w1q, w2q: quant.w2q, hidden, name, buckets });
 const metrics = {
   name,
   hidden,
+  buckets,
   bestEpoch,
   epochs,
   config,
@@ -462,7 +468,7 @@ const metrics = {
 };
 writeFileSync(join(outDir, "metrics.json"), JSON.stringify(metrics, null, 2));
 if (exportPath) {
-  const note = `Trained with scripts/nnue-train.mjs | ${name} | hidden=${hidden} | val RMSE float=${valFloat.rmse.toFixed(2)} int=${valInt.rmse.toFixed(2)} cp`;
+  const note = `Trained with scripts/nnue-train.mjs | ${name} | hidden=${hidden} | buckets=${buckets} | val RMSE float=${valFloat.rmse.toFixed(2)} int=${valInt.rmse.toFixed(2)} cp`;
   writeFileSync(exportPath, renderWeightsModule(encoded, note));
   log(`exported model to ${exportPath}`);
 }

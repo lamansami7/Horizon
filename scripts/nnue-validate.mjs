@@ -9,7 +9,7 @@
 //   5. safe fallback to the classical evaluation when the model is invalid
 //   6. agreement with the classical evaluation on a validation sample and speed
 //
-// Usage: bun scripts/nnue-validate.mjs [--val .anchors/nnue-v2/run2-h128/val.jsonl] [--depth 9]
+// Usage: bun scripts/nnue-validate.mjs [--val .anchors/nnue-v3/run-b1-h128/val.jsonl] [--depth 9]
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { Board, moveToUci } from "../src/lib/hs/board.ts";
@@ -24,14 +24,14 @@ import {
 } from "../src/lib/hs/nnue.ts";
 import { NNUE_MODEL_B64, NNUE_MODEL_META } from "../src/lib/hs/nnue_weights.ts";
 import { searchPosition } from "../src/lib/hs/search.ts";
-import { forwardInt, makeRng } from "./nnue-core.mjs";
+import { encodeModel, forwardInt, makeRng } from "./nnue-core.mjs";
 
 function arg(name, def) {
   const i = process.argv.indexOf("--" + name);
   if (i >= 0 && i + 1 < process.argv.length) return process.argv[i + 1];
   return def;
 }
-const valFile = arg("val", ".anchors/nnue-v2/run2-h128/val.jsonl");
+const valFile = arg("val", ".anchors/nnue-v3/run-b1-h128/val.jsonl");
 const benchDepth = Number(arg("depth", 9));
 const outFile = arg("out", ".anchors/nnue-validate.json");
 
@@ -53,8 +53,10 @@ check("bundled model is not the empty placeholder", NNUE_MODEL_B64.length > 0, `
   const flipped = (b64[10] === "A" ? "B" : "A") + b64.slice(1);
   const badChecksum = decodeNnueModel({ meta: NNUE_MODEL_META, b64: flipped });
   check("corrupted weights rejected", badChecksum.model === null && badChecksum.error.length > 0, badChecksum.error);
-  const badVersion = decodeNnueModel({ meta: { ...NNUE_MODEL_META, version: 2 }, b64 });
+  const badVersion = decodeNnueModel({ meta: { ...NNUE_MODEL_META, version: 9 }, b64 });
   check("wrong version rejected", badVersion.model === null, badVersion.error);
+  const badBuckets = decodeNnueModel({ meta: { ...NNUE_MODEL_META, buckets: 99 }, b64 });
+  check("wrong bucket count rejected", badBuckets.model === null, badBuckets.error);
   const badHidden = decodeNnueModel({ meta: { ...NNUE_MODEL_META, hidden: NNUE_MODEL_META.hidden + 1 }, b64 });
   check("wrong hidden size rejected", badHidden.model === null, badHidden.error);
   const badB64 = decodeNnueModel({ meta: NNUE_MODEL_META, b64: b64.slice(0, -4) + "!!!!" });
@@ -100,7 +102,7 @@ for (const fen of allFens) {
   const board = new Board(fen);
   board.refreshAcc();
   const runtime = evaluate(board); // NNUE is active
-  const ref = forwardInt(fen, undefined, model.w1, model.w2, h);
+  const ref = forwardInt(fen, undefined, model.w1, model.w2, h, model.buckets);
   compared++;
   if (runtime !== ref) mismatch++;
 }
@@ -216,6 +218,59 @@ check("runtime inference equals reference integer inference", mismatch === 0, `c
   check("invalid model falls back to classical", nnueActive() === false && fb === cls && nnueStatus().reason !== "ok", `reason=${nnueStatus().reason}`);
   const restored = installNnueModel(bundled);
   check("bundled model restored", restored === true && nnueActive() === true);
+}
+
+/* 5b. Version 2 (king buckets): decode, inference and accumulator refresh - */
+{
+  const h2 = 8;
+  const b2 = 6;
+  const rng2 = makeRng(999);
+  const w1q = new Int8Array(b2 * 768 * h2);
+  for (let i = 0; i < w1q.length; i++) w1q[i] = Math.round((rng2() * 2 - 1) * 20);
+  const w2q = new Int8Array(h2);
+  for (let i = 0; i < h2; i++) w2q[i] = Math.round((rng2() * 2 - 1) * 30);
+  const v2 = encodeModel({ w1q, w2q, hidden: h2, name: "validate-b6-h8", buckets: b2 });
+  const v2dec = decodeNnueModel(v2);
+  check("version 2 king-bucket model decodes", v2dec.model !== null && v2dec.model.buckets === b2, v2dec.error);
+  const v2bad = decodeNnueModel({ meta: { ...v2.meta, buckets: 1 }, b64: v2.b64 });
+  check("version 2 model with wrong bucket count rejected", v2bad.model === null, v2bad.error);
+  const installedV2 = installNnueModel(v2);
+  let v2mismatch = 0;
+  let v2maxDiff = 0;
+  let v2checked = 0;
+  if (installedV2) {
+    for (const fen of specialFens) {
+      const board = new Board(fen);
+      board.refreshAcc();
+      v2maxDiff = Math.max(v2maxDiff, board.checkAcc());
+      const ref = forwardInt(fen, undefined, w1q, w2q, h2, b2);
+      if (evaluate(board) !== ref) v2mismatch++;
+      v2checked++;
+    }
+    // Walk both kings across bucket borders and check the accumulators.
+    const board = new Board("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+    board.refreshAcc();
+    const walk = ["e1e2", "e8e7", "e2e3", "e7e6", "e3d4", "e6d6", "d4c4", "d6c6", "c4b4", "c6b6", "b4a4", "b6a6"];
+    for (const uci of walk) {
+      const mv = board.legalMoves().find((m) => moveToUci(m) === uci);
+      if (!mv || !board.makeMove(mv)) { v2maxDiff = Math.max(v2maxDiff, 1); break; }
+      v2maxDiff = Math.max(v2maxDiff, board.checkAcc());
+      const fresh = new Board(board.fen());
+      fresh.refreshAcc();
+      if (evaluate(board) !== evaluate(fresh)) v2mismatch++;
+      v2checked++;
+    }
+    while (board.histPly > 0) {
+      board.unmakeMove();
+      v2maxDiff = Math.max(v2maxDiff, board.checkAcc());
+    }
+    const restored = installNnueModel(bundled);
+    check("version 2 model: runtime equals reference, accumulators exact",
+      v2mismatch === 0 && v2maxDiff === 0 && v2checked > 10 && restored,
+      `checked=${v2checked} mismatches=${v2mismatch} maxDiff=${v2maxDiff} restored=${restored}`);
+  } else {
+    check("version 2 model: runtime equals reference, accumulators exact", false, "install failed");
+  }
 }
 
 /* Speed: fixed-depth classical vs NNUE --------------------------------- */

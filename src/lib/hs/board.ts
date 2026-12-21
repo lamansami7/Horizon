@@ -13,9 +13,11 @@ import { EG_TABLE, MG_TABLE, PHASE_W } from "./tables";
 import {
   NNUE_MAX_H,
   addPieceToAcc,
+  addPieceToPerspective,
   getNnueModel,
   nnueActive,
   nnueGeneration,
+  nnueKingBucket,
   nnueRestoreAcc,
   nnueSaveAcc,
 } from "./nnue";
@@ -142,13 +144,19 @@ CASTLE_CLEAR[56] = 8; // a8 -> black queenside
 CASTLE_CLEAR[63] = 4; // h8 -> black kingside
 
 // Deterministic 32-bit Zobrist tables (two independent keys for verification).
+// Each generator is a counter passed through a non-linear bit mixer (murmur3
+// style). The earlier xorshift32 generators were linear over GF(2) and ran in
+// lockstep, so both halves of a key were correlated: a combination of keys
+// that cancelled in the low half also cancelled in the high half, which cut
+// the effective hash from 64 bits to 32 bits and caused real collisions.
 function makeRng(seed: number): () => number {
-  let state = seed >>> 0 || 0x9e3779b9;
+  let state = seed >>> 0;
   return () => {
-    state ^= state << 13;
-    state ^= state >>> 17;
-    state ^= state << 5;
-    return state >>> 0;
+    state = (state + 0x9e3779b9) >>> 0;
+    let z = state;
+    z = Math.imul(z ^ (z >>> 16), 0x85ebca6b);
+    z = Math.imul(z ^ (z >>> 13), 0xc2b2ae35);
+    return (z ^ (z >>> 16)) >>> 0;
   };
 }
 
@@ -211,6 +219,9 @@ export class Board {
   tmpLo = 0;
   tmpHi = 0;
 
+  /** Cached isInsufficientMaterial() result: -1 = unknown, 0 = false, 1 = true. */
+  private insufficient = -1;
+
   /** NNUE accumulators: [0] = white perspective, [1] = black perspective. */
   readonly acc = new Int16Array(2 * NNUE_MAX_H);
   /** Generation of the active NNUE model the accumulators were built for (-1 = stale). */
@@ -233,6 +244,7 @@ export class Board {
   private readonly undoMg = new Int32Array(MAX_HISTORY);
   private readonly undoEg = new Int32Array(MAX_HISTORY);
   private readonly undoPhase = new Int32Array(MAX_HISTORY);
+  private readonly undoInsufficient = new Int8Array(MAX_HISTORY);
 
   private nullDepth = 0;
   private readonly nullHashLo = new Int32Array(MAX_PLY);
@@ -291,13 +303,16 @@ export class Board {
     this.ep = parts[3] && parts[3] !== "-" ? parseSquare(parts[3]) : -1;
     this.halfmove = Number(parts[4] ?? 0) || 0;
     this.fullmove = Number(parts[5] ?? 1) || 1;
+    this.insufficient = -1;
     this.computeHash();
     this.histPly = 0;
     this.repLo[0] = this.hashLo;
     this.repHi[0] = this.hashHi;
     this.nullDepth = 0;
-    // placePiece filled the accumulators from zero while NNUE was active.
-    this.accGen = nnueActive() ? nnueGeneration() : -1;
+    // The king buckets (NNUE version 2) depend on the final king squares, so
+    // rebuild the accumulators from the loaded position when NNUE is active.
+    this.accGen = -1;
+    if (nnueActive()) this.refreshAcc();
   }
 
   /** Toggle a piece on a square in every bitboard. */
@@ -319,7 +334,7 @@ export class Board {
     this.mgPsq += MG_TABLE[piece]![sq]!;
     this.egPsq += EG_TABLE[piece]![sq]!;
     this.phase += PHASE_W[piece & 7]!;
-    if (nnueActive()) addPieceToAcc(this.acc, piece, sq, 1);
+    if (nnueActive()) addPieceToAcc(this.acc, piece, sq, 1, this.kings[0]!, this.kings[1]!);
   }
 
   /** Remove a piece from a square (bitboards and incremental totals). */
@@ -328,7 +343,7 @@ export class Board {
     this.mgPsq -= MG_TABLE[piece]![sq]!;
     this.egPsq -= EG_TABLE[piece]![sq]!;
     this.phase -= PHASE_W[piece & 7]!;
-    if (nnueActive()) addPieceToAcc(this.acc, piece, sq, -1);
+    if (nnueActive()) addPieceToAcc(this.acc, piece, sq, -1, this.kings[0]!, this.kings[1]!);
   }
 
   /** Recompute NNUE accumulators from scratch. */
@@ -336,9 +351,23 @@ export class Board {
     this.acc.fill(0);
     for (let sq = 0; sq < 64; sq++) {
       const p = this.board[sq]!;
-      if (p) addPieceToAcc(this.acc, p, sq, 1);
+      if (p) addPieceToAcc(this.acc, p, sq, 1, this.kings[0]!, this.kings[1]!);
     }
     this.accGen = nnueActive() ? nnueGeneration() : -1;
+  }
+
+  /** Rebuild one perspective's NNUE accumulator (after its king changes bucket). */
+  private refreshPerspective(perspective: number): void {
+    const m = getNnueModel();
+    if (!m) return;
+    const h = m.hidden;
+    const off = perspective * NNUE_MAX_H;
+    for (let j = 0; j < h; j++) this.acc[off + j] = 0;
+    const ownKing = this.kings[perspective]!;
+    for (let sq = 0; sq < 64; sq++) {
+      const p = this.board[sq]!;
+      if (p) addPieceToPerspective(this.acc, perspective, p, sq, ownKing);
+    }
   }
 
   /** Max absolute difference between incremental and recomputed accumulators (0 = consistent). */
@@ -348,7 +377,7 @@ export class Board {
     const fresh = new Int16Array(2 * NNUE_MAX_H);
     for (let sq = 0; sq < 64; sq++) {
       const p = this.board[sq]!;
-      if (p) addPieceToAcc(fresh, p, sq, 1);
+      if (p) addPieceToAcc(fresh, p, sq, 1, this.kings[0]!, this.kings[1]!);
     }
     let diff = 0;
     for (let p = 0; p < 2; p++) {
@@ -904,6 +933,7 @@ export class Board {
     this.undoMg[undoIndex] = this.mgPsq;
     this.undoEg[undoIndex] = this.egPsq;
     this.undoPhase[undoIndex] = this.phase;
+    this.undoInsufficient[undoIndex] = this.insufficient;
 
     let lo = oldHashLo;
     let hi = oldHashHi;
@@ -934,6 +964,8 @@ export class Board {
       }
     }
     this.undoCaptured[undoIndex] = captured;
+    // Only a capture or a promotion can change the insufficient-material result.
+    if (captured || promo) this.insufficient = -1;
 
     lo ^= Z_PIECE_LO[piece]![from]!;
     hi ^= Z_PIECE_HI[piece]![from]!;
@@ -960,6 +992,14 @@ export class Board {
         this.placePiece(rook, rookTo);
         lo ^= Z_PIECE_LO[rook]![rookFrom]! ^ Z_PIECE_LO[rook]![rookTo]!;
         hi ^= Z_PIECE_HI[rook]![rookFrom]! ^ Z_PIECE_HI[rook]![rookTo]!;
+      }
+      // With king buckets, the moving side's own perspective uses its king's
+      // bucket; if the king entered another bucket, rebuild that accumulator.
+      if (nnueActive()) {
+        const m = getNnueModel();
+        if (m && m.buckets > 1 && nnueKingBucket(from, us) !== nnueKingBucket(to, us)) {
+          this.refreshPerspective(us);
+        }
       }
     }
     if (type === ROOK) {
@@ -1028,6 +1068,7 @@ export class Board {
     this.mgPsq = this.undoMg[undoIndex]!;
     this.egPsq = this.undoEg[undoIndex]!;
     this.phase = this.undoPhase[undoIndex]!;
+    this.insufficient = this.undoInsufficient[undoIndex]!;
 
     const moved = this.board[to]!;
     const original = promo ? pieceOf(us, PAWN) : moved;
@@ -1147,6 +1188,8 @@ export class Board {
 
   /** Draw by the fifty-move rule or a position that cannot be won. */
   isDrawByRule(): boolean {
-    return this.halfmove >= 100 || this.isInsufficientMaterial();
+    if (this.halfmove >= 100) return true;
+    if (this.insufficient < 0) this.insufficient = this.isInsufficientMaterial() ? 1 : 0;
+    return this.insufficient === 1;
   }
 }

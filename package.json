@@ -9,7 +9,9 @@
     "typecheck": "tsc --noEmit",
     "benchmark": "bun scripts/benchmark-engine.mjs",
     "match": "bun scripts/sf-arena.mjs",
-    "ab": "bun scripts/ab-arena.mjs"
+    "ab": "bun scripts/ab-arena.mjs",
+    "verify": "bun scripts/verify.mjs",
+    "perft": "bun scripts/perft.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.16.5",

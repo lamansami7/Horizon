@@ -2,6 +2,7 @@
 // Original code written for this project. Run with Bun.
 
 export const NNUE_INPUTS = 768;
+export const NNUE_BUCKET_COUNT = 6;
 export const NNUE_QA = 32;
 export const NNUE_QB = 128;
 export const NNUE_CLAMP = 64;
@@ -18,24 +19,38 @@ export function makeRng(seed) {
   };
 }
 
-export function featureIndex(perspective, piece, sq) {
+export function featureIndex(perspective, piece, sq, bucket = 0) {
   const type = piece & 7; // 1..6
   const color = piece >> 3; // 0 = white, 1 = black
   const rel = perspective === 0 ? sq : sq ^ 56;
-  return (((type - 1) << 1) | (color ^ perspective)) * 64 + rel;
+  return bucket * NNUE_INPUTS + (((type - 1) << 1) | (color ^ perspective)) * 64 + rel;
+}
+
+/** Own-king bucket (0..5) for a king square from `perspective`'s point of view. Mirrors nnueKingBucket. */
+export function kingBucket(kingSq, perspective) {
+  const rel = perspective === 0 ? kingSq : kingSq ^ 56;
+  const file = rel & 7;
+  const mirrorFile = file < 4 ? file : 7 - file;
+  const fileGroup = mirrorFile <= 1 ? 0 : mirrorFile === 2 ? 1 : 2;
+  const rankGroup = (rel >> 3) <= 1 ? 0 : 1;
+  return rankGroup * 3 + fileGroup;
 }
 
 /**
  * Parse a FEN and return the active features for both perspectives.
  * f0 = white perspective, f1 = black perspective (each 768 inputs, 32 active max).
  */
-export function featuresFromFen(fen) {
+export function featuresFromFen(fen, buckets = 1) {
+  if (buckets !== 1 && buckets !== NNUE_BUCKET_COUNT) {
+    throw new Error("invalid bucket count: " + buckets + " (use 1 or " + NNUE_BUCKET_COUNT + ")");
+  }
   const parts = fen.trim().split(/\s+/);
   const rows = (parts[0] ?? "").split("/");
   if (rows.length !== 8) throw new Error("invalid FEN: " + fen);
-  const f0 = new Int32Array(32);
-  const f1 = new Int32Array(32);
-  let n = 0;
+  const pieces = [];
+  const squares = [];
+  let whiteKing = -1;
+  let blackKing = -1;
   for (let r = 0; r < 8; r++) {
     let file = 0;
     const rank = 7 - r;
@@ -50,12 +65,26 @@ export function featuresFromFen(fen) {
       const color = ch === lower ? 1 : 0; // lowercase = black
       const piece = color * 8 + type;
       const sq = rank * 8 + file;
-      f0[n] = featureIndex(0, piece, sq);
-      f1[n] = featureIndex(1, piece, sq);
-      n++;
+      if (type === 6) {
+        if (color === 0) whiteKing = sq;
+        else blackKing = sq;
+      }
+      pieces.push(piece);
+      squares.push(sq);
       file++;
     }
     if (file !== 8) throw new Error("invalid FEN: " + fen);
+  }
+  if (whiteKing < 0 || blackKing < 0) throw new Error("invalid FEN (missing king): " + fen);
+  const n = pieces.length;
+  if (n > 32) throw new Error("invalid FEN: too many pieces");
+  const f0 = new Int32Array(32);
+  const f1 = new Int32Array(32);
+  const b0 = buckets > 1 ? kingBucket(whiteKing, 0) : 0;
+  const b1 = buckets > 1 ? kingBucket(blackKing, 1) : 0;
+  for (let i = 0; i < n; i++) {
+    f0[i] = featureIndex(0, pieces[i], squares[i], b0);
+    f1[i] = featureIndex(1, pieces[i], squares[i], b1);
   }
   return { whiteToMove: parts[1] !== "b", n, f0, f1 };
 }
@@ -87,15 +116,15 @@ export function forwardIntFeatures(fStm, fOpp, base, cnt, w1q, w2q, h) {
 }
 
 /** Integer inference from a FEN (or parsed features). */
-export function forwardInt(fen, whiteToMove, w1q, w2q, h) {
-  const fs = typeof fen === "string" ? featuresFromFen(fen) : fen;
+export function forwardInt(fen, whiteToMove, w1q, w2q, h, buckets = 1) {
+  const fs = typeof fen === "string" ? featuresFromFen(fen, buckets) : fen;
   const side = whiteToMove ?? fs.whiteToMove;
   return forwardIntFeatures(side ? fs.f0 : fs.f1, side ? fs.f1 : fs.f0, 0, fs.n, w1q, w2q, h);
 }
 
 /** Quantize float weights (w2 is in centipawn units) into int8 arrays. */
 export function quantize(w1f, w2f, h) {
-  const w1q = new Int8Array(NNUE_INPUTS * h);
+  const w1q = new Int8Array(w1f.length);
   const w2q = new Int8Array(h);
   let clipped1 = 0;
   let clipped2 = 0;
@@ -158,12 +187,16 @@ export function base64Encode(bytes) {
 }
 
 /** Encode quantized int8 weights into the bundled model format. */
-export function encodeModel({ w1q, w2q, hidden, name }) {
+export function encodeModel({ w1q, w2q, hidden, name, buckets = 1 }) {
+  if (buckets !== 1 && buckets !== NNUE_BUCKET_COUNT) {
+    throw new Error("invalid bucket count: " + buckets + " (use 1 or " + NNUE_BUCKET_COUNT + ")");
+  }
+  if (w1q.length !== NNUE_INPUTS * buckets * hidden) throw new Error("w1 size does not match buckets/hidden");
   const bytes = new Uint8Array(w1q.length + w2q.length);
   bytes.set(new Uint8Array(w1q.buffer, w1q.byteOffset, w1q.length), 0);
   bytes.set(new Uint8Array(w2q.buffer, w2q.byteOffset, w2q.length), w1q.length);
   const sum = checksum(bytes);
-  const meta = { version: 1, name, hidden, checksum: sum };
+  const meta = buckets > 1 ? { version: 2, name, hidden, buckets, checksum: sum } : { version: 1, name, hidden, checksum: sum };
   return { meta, b64: base64Encode(bytes) };
 }
 
@@ -173,7 +206,7 @@ export function renderWeightsModule({ meta, b64 }, note) {
     "// Bundled NNUE model for Horizon. Generated by scripts/nnue-train.mjs; do not edit by hand.\n" +
     (note ? `// ${note}\n` : "") +
     "export const NNUE_MODEL_META = " +
-    JSON.stringify({ version: meta.version, name: meta.name, hidden: meta.hidden, checksum: meta.checksum }, null, 2) +
+    JSON.stringify({ version: meta.version, name: meta.name, hidden: meta.hidden, ...(meta.buckets !== undefined ? { buckets: meta.buckets } : {}), checksum: meta.checksum }, null, 2) +
     " as const;\n\n" +
     'export const NNUE_MODEL_B64 = "' +
     b64 +

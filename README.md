@@ -10,100 +10,96 @@ This repo is for maximum playing strength only. The engine must play like a ches
 
 Horizon does not beat full-strength Stockfish yet. Work is in progress.
 
-Measured with the final build of this round (commit `0480f6a`), 48 games per match, both colours, 2 shards. The Stockfish matches use Stockfish 19 at 250 ms per move with Horizon's default depth cap of 12 (`HS_DEPTH=12`). The A/B uses 100 ms per move with no depth cap:
+Measured with the final build of this round (on top of commit `c97ac31`), 48 or 96 games per match, both colours, 2 shards. The Stockfish matches use Stockfish 19 at 250 ms per move with Horizon's default depth cap of 12 (`HS_DEPTH=12`). The A/B and NNUE matches use 100 ms per move with no depth cap:
 
-| Opponent | Fresh run (Dec 21, 2026) | Earlier run of the same build | Pooled (96 games) |
-| -------- | ------------------------ | ----------------------------- | ----------------- |
-| Full-strength Stockfish 19 | 3/48 = 6.3% (±3.5%), 0-6-42 | 2/48 = 4.2% (±2.9%), 0-4-44 | 5/96 = 5.2% (±2.3%) |
-| Stockfish 19, strength dial 2900 | 15.5/48 = 32.3% (±6.7%), 1-29-18 | 13.5/48 = 28.1% (±6.5%), 0-27-21 | 29/96 = 30.2% (±4.7%) |
-| Previous Horizon, A/B at 100 ms | 23/48 = 47.9% (±7.2%), 11-24-13 | 26/48 = 54.2% (±7.2%), 11-30-7 | 49/96 = 51.0% (±5.1%) |
+| Match | Score | W-D-L | Notes |
+| ----- | ----- | ----- | ----- |
+| A/B vs commit `c97ac31` (96 games) | **48/96 = 50.0% ±5.1%** | 24-48-24 | avg depth 12.32 vs 12.22; 127,916 vs 122,325 nodes/move |
+| Stockfish 19, strength dial 2900 (48 games) | **14.5/48 = 30.2% ±6.6%** | 1-27-20 | Horizon depth 11.5-11.6; about 159-169k nodes/move |
+| Full-strength Stockfish 19 (48 games) | **2.5/48 = 5.2% ±3.2%** | 0-5-43 | Horizon depth 11.5; 171-178k nodes/move |
+| Bundled NNUE vs classical, same engine (48 games) | **13/48 = 27.1% ±6.4%** | 2-22-24 | NNUE depth 10.72, 51k nodes/move |
+| New NNUE model vs previous model (48 games) | **26.5/48 = 55.2% ±7.2%** | 12-29-7 | NNUE depth 10.27 vs 10.25 |
 
-Uncertainty is one standard error, `sqrt(p * (1 - p) / n)`. Each match has 12 openings played twice with each colour (4 games per opening); the second shard repeats the first shard's 24 opening-colour pairs, so the standard errors are slightly optimistic. The A/B baseline is the engine at commit `514c778` (the version before this round). The fresh and earlier runs are two samples of the same two builds; the results are within noise. In the fresh 250 ms Stockfish matches Horizon averaged depth 11.1-11.3 and 134-148k nodes per move; Stockfish averaged depth 23.1 at dial 2900 and 37.8 at full strength. Horizon does not beat Stockfish. Full report with all checks and commands: [REPORT.md](REPORT.md). Logs: `.anchors/sf-results/round4/` (fresh) and `.anchors/sf-results/round3/` (earlier run).
+Uncertainty is one standard error, `sqrt(p * (1 - p) / n)`. Each 48-game match has 12 openings played twice with each colour (4 games per opening); the second shard repeats the first shard's 24 opening-colour pairs, so the standard errors are slightly optimistic. The A/B baseline is the engine at commit `c97ac31` (`.anchors/hs-baseline`). The fresh NNUE-vs-classical score is better than the 5/48 = 10.4% recorded for the old NNUE last round, but the build, model and VM load differ; NNUE is still far weaker than the classical evaluation and stays off by default.
 
-Controlled A/B matches at 100 ms per move, 48 games, both colours, paired openings:
+What the numbers say:
 
-- This exact final build vs the original engine at the start of this round (commit `514c778`): fresh run **23/48 = 47.9% (±7.2%), 11 wins, 24 draws, 13 losses** (average depth 11.62 new vs 11.48 old; nodes per move 92,924 vs 90,530); earlier run 26/48 = 54.2% (±7.2%), 11 wins, 30 draws, 7 losses (average depth 11.88 vs 11.86; nodes per move 90,597 vs 86,503). Pooled 49/96 = 51.0% (±5.1%), so the matches do not prove a strength gain. The fixes affect rare positions, and the measured gains are speed and reliability. Logs: `.anchors/sf-results/round4/ab-prev-s0.log`, `ab-prev-s1.log`, and `.anchors/sf-results/round3/ab-final-s0.log`, `ab-final-s1.log`.
-- Bug-fix build (before the final exact speedups and the PV fix) vs the same baseline: 20.5/48 = 42.7% (±7.1%), 6 wins, 29 draws, 13 losses. Average depth was 11.95 (new) vs 11.78 (old); nodes per move were 88,264 vs 89,488. This is about 1.0 standard error below 50%, so the match does not show a difference. Logs: `.anchors/sf-results/round3/ab-batch1-s0.log`, `ab-batch1-s1.log`.
-- Search change tested and reverted: futility and late-move pruning skip check-giving quiet moves. It scored 23.5/48 = 49.0% (±7.2%), 10 wins, 27 draws, 11 losses, with lower average depth (more nodes per move). Logs: `.anchors/sf-results/round3/ab-s1-s0.log`, `ab-s1-s1.log`.
+- **A/B vs `c97ac31`:** 50.0% ±5.1% over 96 games. This build contains correctness fixes and exact speedups, not a new search or evaluation term. The match shows no playing-strength change; the gain is reliability and speed (about 5-6% more nodes per move in games).
+- **Vs Stockfish 19, dial 2900:** 30.2% ±6.6%, mostly draws. This is in the same band as earlier rounds (28.1%-32.3%). On the rough assumption that Stockfish's `UCI_Elo` setting equals a real rating, this is about -147 Elo below 2900. The dial is not an exact rating scale, so treat that as a rough guide only.
+- **Vs full-strength Stockfish 19:** 5.2% ±3.2%; all five draws were move-cap draws. Stockfish searched to depth 39.7 on average (Horizon 11.5). Horizon does not beat Stockfish. An Elo estimate is not meaningful at this score.
+- **Benchmark:** `bun run benchmark` reaches depth 14 in 1.5 s at about 1.08 million nodes/s on this VM (quiet machine; earlier rounds measured depth 13 at about 695k nodes/s on a noisy VM).
 
-A 48-game match has a noise of about ±7% at 100 ms. Small search or evaluation changes need 96 or more games to measure. Do not read a small score difference from a 48-game match as a real strength change.
+Logs: `.anchors/sf-results/final/` (this round) and `.anchors/sf-results/round4/` (previous round's fresh report). Full report with the audit and all checks: [REPORT.md](REPORT.md).
 
-## This round: correctness, time management, and exact speed
+## This round: complete audit, hash fix, exact caches, NNUE v2
 
-Rules and state fixes (each has a regression test):
+The task was a complete audit and next-level improvement pass over the engine. No chess book was supplied or found in the workspace, so no book was analysed. Changes were made one at a time and kept only when tests passed and measurements supported them.
 
-- Fifty-move rule vs checkmate: checkmate delivered by the move that fills the fifty-move clock now wins. Before, a mate in one at halfmove clock 99 was scored 0.00 because the child node returned a draw before checking for mate. Now the engine returns the mate (test: "gives checkmate priority over the fifty-move draw").
-- En passant: generation now checks that the enemy pawn really stands behind the ep target. A hand-written FEN with a bogus ep square no longer produces an illegal ep capture that creates a pawn from nothing. The Zobrist key now includes the ep square only when a pawn of the side to move can capture it: an ep square that changes no legal move must not split repetitions (FIDE position equivalence). Tests cover both.
-- Dead position: king and bishop(s) vs king and bishop(s) with all bishops on one square colour is now a draw in `isInsufficientMaterial`. Opposite-colour bishops are not a dead position. Test added.
-- Ultra-short clock: if the deadline expires before depth 1 completes, every root candidate now reports its real static evaluation (sorted). Before, the fallback moved but all candidates reported mate 1000 from `-INF`. Test added with a high-branching position at 1 ms.
-- LMR history lookup used the opponent's history slots (`board.side` after `makeMove`). It now uses the mover's slots.
-- Latent mask typo in `eval.ts`: `FILE_H_LO` was taken from `FILE_HI[7]` instead of `FILE_LO[7]`. The two values are numerically identical (`0x80808080`) because of the 32+32 bitboard split, so no score changed (checked on 9,540 random positions: 0 differences). The constant is now correct and a pawn-attack test guards the h-file wrap case. An unreachable pawn "defended" branch was removed.
-- Shared search scratch tables could leak a stale PV length from an earlier search after a draw or repetition early return, which produced illegal PV tails. `analyze()` now clears `pvLength`, and every negamax/quiesce node records its PV length before any early return. Found by an independent audit. Checked with 720 short searches over random and repetition-rich positions: 3,290 PV moves, 0 illegal. Test added.
+Audit findings and fixes that were kept:
 
-Time management:
+- **Zobrist hash had only 32 effective bits (fixed).** `makeRng` used xorshift32 for both halves of the 64-bit key. Xorshift32 is linear over GF(2) and both generators ran in lockstep, so a combination of keys that cancelled in the low half also cancelled in the high half. A real collision was found: `r3k2r/p1ppqpb1/bn2p1p1/3PN3/1p2P1n1/2N4p/PPPBBPPP/R4K1R b kq - 1 2` and `r1bq1rk1/pp2bppp/2n1pn2/3p4/3P4/1P1BPN2/P2NQPPP/R1B2RK1 b - - 0 9` had the same 64-bit key. The generator is now a counter passed through a non-linear murmur3-style bit mixer for each half. The collision pair now differs, a unit test checks it plus deterministic random playouts (0 false collisions), and fixed-depth search results are unchanged apart from placement effects from the new keys.
+- **Exact classical evaluation cache.** `evaluateClassical` now uses a direct-mapped cache of 2^18 entries (3 MiB: two 32-bit keys and one 32-bit score per entry). The classical score depends only on the position, so cached values are exact; NNUE scores are never cached. `evaluateClassicalFresh` and `evalCacheHas` are exported for tests, and a unit test checks cached versus fresh scores through moves and unmake.
+- **Insufficient-material cache.** `isDrawByRule()` recomputed the dead-position test at every node. The result is now cached in `Board` and invalidated only on a capture or promotion, saved and restored through `makeMove`/`unmakeMove`, and reset in `loadFen`. A unit test checks the capture sequence.
+- **NNUE version 2 (king buckets) support, faster runtime, refreshed model.** `nnue.ts`, `board.ts` and the training scripts now support 6 own-king buckets (version 1 models still load). Accumulators are rebuilt for a perspective when its king changes bucket; save/restore and inference are faster. The bundled model was retrained (`hs-nnue-v3-distill-h128`): it generalizes slightly better than the old `hs-nnue-v2-distill-h128` on 17,963 unseen positions (RMSE 54.35 vs 54.99 cp). See the NNUE section below.
+- **Testing system.** Unit tests grew from 42 to 46 (Zobrist keys, eval cache exactness, insufficient-material cache, synthetic king-bucket accumulator test). Two reproducible verification scripts are now committed: `scripts/perft.mjs` (deep perft + make/unmake restore checks) and `scripts/verify.mjs` (random playouts against chess.js, hash consistency, eval mirror symmetry, make/unmake, and NNUE accumulator consistency). `scripts/nnue-validate.mjs` now also validates a synthetic version 2 king-bucket model.
+- **Rejected and removed:** connected passed pawns + rook behind passed pawn evaluation terms (48-game A/B: 22.5/48 = 46.9% ±7.2%, W-D-L 11-23-14; reverted); storing static eval in the transposition table (4 MiB; paired benchmark 1.028x median / 0.988x min; reverted); starting the repetition loop at distance 4 (changed fixed-depth search results; reverted); king-bucket networks (much worse validation and holdout error; not bundled).
 
-- New `src/lib/hs/time.ts` with `allocateMoveTime`. A fixed `movetime` takes priority. Otherwise the allocator uses the side-to-move clock (`wtime`/`btime`), increment (`winc`/`binc`) and optional `movestogo`: `clock / moves + 0.8 * inc`, with 30 moves to go by default (max 50), never more than half of the remaining clock, and at least 1 ms.
-- `HsAnalyzeOptions` (search) and `AnalyzeOptions` (`src/lib/engine.ts`) accept `wtime`, `btime`, `winc`, `binc`, `movestogo`; `movetime` is now optional. The browser wrapper's hung-worker timeout uses the same allocation.
-- The engine always returns its best completed legal move. If no iteration completes, it uses the static evaluation of every root move. Tests cover the allocator, a clock-only search, and the 1 ms case.
+Speed measurements (fixed depth 8 on 8 positions, current vs `c97ac31` baseline):
 
-Exact speed changes (same nodes, same best moves, same scores at fixed depth):
+- Warm repeated benchmark (`.anchors/round4/fixed-bench.mjs`, 7 paired rounds, eval cache already warm): median 191 -> 142 ms (1.35x), min 173 -> 137 ms (1.26x). Best move, score and PV were identical on all 8 positions; node counts were identical on 7 of 8 (one position differed by 4 nodes out of 46k because the new Zobrist keys change TT replacement). An earlier run under VM load measured 1.17-1.18x.
+- Cold single-search benchmark (one fresh process per run, 8 positions): median 280.3 -> 264.6 ms (about 1.06x), min 270.1 -> 255.3 ms; nodes 199,297 -> 199,407. In games at 100 ms per move the new build averaged 127,916 nodes/move vs 122,325 (+4.6%) and 12.32 vs 12.22 plies. The warm number is higher because repeated searches over the same positions hit the evaluation cache; the cold number and the match agree on about a 5-6% effective gain.
+- NNUE runtime with the same weights: median 619 -> 483 ms (1.28x), min 592 -> 456 ms (1.30x) at fixed depth 8 on 4 positions.
 
-- The parent already computes `givesCheck` after `makeMove`; it now passes that value to the child (`negamax(..., givesCheck)`) and to quiescence instead of each node recomputing `inCheck()`. `kingDanger` uses `(units * units) >> 7` instead of `Math.floor(units * units / 128)`. Paired interleaved fixed-depth-9 benchmark on this VM: median 50.8 ms to 49.7 ms, minimum 50.1 ms to 48.8 ms (about 2-3% faster, identical node counts). Fixed-depth-6 node counts and results are identical on all 10 test positions (87,270 nodes).
-- Search scratch buffers (`killers`, `history`, `counter`, move stack, eval stack, PV table/length, move/score buffers, temporaries) are shared at module scope instead of allocating about 0.4 MB per search call. The tables that survive between searches are reset in `analyze()`.
-- NNUE active state is cached in one boolean, so `placePiece`/`removePiece`/`makeMove` do not call `getNnueModel()` in the hot path when NNUE is off.
-
-Verification for this round:
-
-- `bun run typecheck` — pass.
-- `bun run test` — 42 tests pass (was 33).
-- `bun run benchmark` — pass; opening search reaches depth 13 in 1.5 s at about 695k nodes/s on this VM (cold run 651k nodes/s).
-- Deep perft (dev script): every case passes. Depth 5: startpos 4,865,609, position 3 674,624. Depth 4: Kiwipete 4,085,603, position 4 and its mirror 422,333, position 5 2,103,487, position 6 3,894,594. `makeMove`/`unmakeMove` restore FEN, hash, material/PST/phase on 6,723 leaves with 0 errors.
-- Cross-check against chess.js over 300 random games and 20,788 positions: legal move lists are identical (0 mismatches), the incremental hash equals a full recompute and a fresh `Board(fen)`, the classical evaluation is mirror-symmetric within ±1 cp, and unmaking every move restores the start position (0 state errors).
-- PV legality probe with shared transposition table: 720 searches, 3,290 PV moves, 0 illegal.
-- `bun scripts/nnue-validate.mjs` — all checks pass. At fixed depth 9 on this VM: classical 526,339 nps, NNUE 281,685 nps (NNUE is about 0.54x the classical speed; an earlier run measured 0.59x).
-
-### Previous rounds (kept for history)
-
-Previous round (committed as `9917daa`): A/B of that final engine against the engine at the start of that task (100 ms, 48 games): 20.5/48 = 42.7% (±7.1%, 5-31-12). The search was identical at fixed depth, so that result is noise; the gain of that round was speed (about 4-5% faster in a paired fixed-depth benchmark from a quiescence SEE pre-filter, faster `isSquareAttacked`, and inlined popcount). That round also fixed two evaluation bugs: the king-attack danger sign was inverted, and the king-zone offsets ignored NW/SE. The engine after those fixes scored 30/48 = 62.5% (±7.0%) against the commit `9917daa` engine. Its A/B for the final engine was 24/48 = 50.0% against the original engine.
-
-The previous task's engine scored 24/48 = 50.0% against the original engine (then called HS Engine). Steps along the way (100 ms, 48 games, vs the original engine unless noted): bitboard rewrite 22/48 = 45.8%; stronger king-attack term 24.5/48 = 51.0%; LMR starting at the third legal move 29/48 = 60.4%; passed-pawn king proximity 26.5/48 = 55.2%; LMR coefficient 0.65 25.5/48 = 53.1%; previous task final engine 24/48 = 50.0%.
-
-Tested and removed (no gain or weaker):
-
-- Continuation history for quiet-move ordering: 24/48 = 50.0%.
-- Piece "threats" evaluation terms: 22.5/48 = 46.9%.
-- Demoting losing captures below quiet moves: pooled 46.5/96 = 48.4%, about 9% slower.
-- LMR coefficient 0.65 to 0.80: 25.5/48 = 53.1%, reverted.
-- Bulk-mask rewrite of the pawn/king evaluator (identical output, 0.92x speed) and king-distance lookup table (0.96x), removed.
-- Check-preserving futility/LMP pruning (this round): 23.5/48 = 49.0% ±7.2%, lower depth, reverted.
-- Transposition table of 2^22 entries: 22/48 = 45.8%.
+Memory: the transposition table is still 2^21 entries (about 27 MB); the evaluation cache adds 3 MiB. No new dependencies or assets were added.
 
 ## Neural evaluation (NNUE, optional, off by default)
 
 `src/lib/hs/nnue.ts` and `nnue_weights.ts` hold an original NNUE-style evaluation:
 
-- 768 half-relative piece-square inputs per perspective (6 piece types x 2 colours x 64 squares, rank-flipped for the black perspective), one Int16 accumulator per perspective, one clipped-ReLU hidden layer (up to 128 units, clamp 2.0), shared integer output layer, antisymmetric score `out(stm) - out(enemy)`.
-- Quantized: int8 weights (QA=32, QB=128), int16 accumulators, integer inference only. Score in cp = round(out * 25 / 1024).
-- Incremental accumulators in `Board.acc`: updated on `placePiece`/`removePiece`, saved on `makeMove` (with a model generation tag), restored on `unmakeMove`; `refreshAcc()`/`checkAcc()` for rebuild and verification. A generation counter bumps on enable/model swap; `nnueEvaluate` and `makeMove` refresh a stale board automatically.
-- Versioned model: base64 weights + metadata (version, name, hidden size, FNV-1a checksum). `decodeNnueModel` validates everything and rejects corrupted models; the classical evaluation is the default and always the fallback. Enable with `setNnueEnabled(true)` or `searchPosition(fen, { ..., nnue: true })`.
-- Bundled model `hs-nnue-v2-distill-h128` (hidden 128, 98,432 int8 weights, 131,244 bytes base64, checksum 2548388364): trained on distillation data labelled by the fixed classical evaluator (109,353 rows from 1,280 games, seeds 1-4, unique game ids 0..1279; after dedupe 100,836 rows in 1,200 games; game-level split 90,607 train / 10,229 val from 120 held-out games). Best epoch 23 of 30: validation RMSE 56.98 cp integer (56.87 cp float), MAE 41.76 cp, bias -4.65 cp. The first bundled model (`hs-nnue-v1-distill-h128`) was trained on labels from the old, buggy evaluator: integer val RMSE 58.43 cp, MAE 42.45, bias -4.25 on its own 10,287-position split. H=96 on the v1 split: 58.97 cp. Self-play search labels (160 games, depth 7, 13,933 samples) reached only 222.5 cp (H=64) / 227.2 cp (H=128), so distillation wins at this data scale.
-- Strength: the v2 model vs the fixed classical evaluation (48 games, 100 ms) scored 5/48 = 10.4% (±4.4%, 1-8-39). The v1 model scored 7/48 = 14.6% against the old classical evaluation. The NNUE path is slower too: this round's validation measured classical 479,533 nps vs NNUE 285,092 nps at fixed depth 9, and an earlier run about 390k vs 690k nps. It stays off by default.
+- **Version 1 features:** 768 half-relative piece-square inputs per perspective (6 piece types x 2 colours x 64 squares, rank-flipped for the black perspective), one Int16 accumulator per perspective, one clipped-ReLU hidden layer (up to 128 units, clamp 2.0), shared integer output layer, antisymmetric score `out(stm) - out(enemy)`.
+- **Version 2 (king buckets):** each perspective's 768 inputs are repeated for 6 own-king buckets (rank group: home two ranks vs further; mirrored-file group: a/h-b/g, c/f, d/e). The own-king bucket selects the weights, so the network can learn king-relative terms. When a king moves to another bucket, that perspective's accumulator is rebuilt. Version 2 models require exactly 6 buckets; version 1 models still load and behave as before. No version 2 model is bundled because they measured much worse (below).
+- **Quantization:** int8 weights (QA=32, QB=128), int16 accumulators, integer inference only. Score in cp = round(out * 25 / 1024).
+- **Model file:** base64 weights + metadata (version, name, hidden size, optional buckets, FNV-1a checksum). `decodeNnueModel` validates everything and rejects corrupted models; the classical evaluation is the default and always the fallback. Enable with `setNnueEnabled(true)` or `searchPosition(fen, { ..., nnue: true })`.
+- **Bundled model `hs-nnue-v3-distill-h128`:** version 1, hidden 128, 98,432 int8 weights (131,244 base64 bytes, checksum 402487196). Trained on distillation data labelled by the classical evaluator: 1,280 games (4 files x 320 games, seeds 1-4, depth 4, game ids offset 0/320/640/960). After cleaning and exact-FEN dedupe: 101,777 rows in 1,197 games; game-level split 91,292 train / 10,485 val from 120 held-out games. Adam + cosine LR (`--buckets 1 --epochs 24 --batch 512 --lr 0.03 --seed 1`), best epoch 23: float val RMSE 56.25, integer val RMSE 56.32 cp, MAE 41.87, bias -4.53.
 
-Why no new NNUE model this round: the 768 piece-square inputs cannot express the classical evaluation's mobility, king-safety and pawn-structure terms well enough. Label agreement with the teacher is about 57 cp RMSE, and in play the model loses heavily to the classical evaluation while running slower. A realistic improvement needs more expressive features (king-relative or king-bucket inputs), much more training data (high-depth search labels or far more distilled games), and faster inference (fused accumulator updates or WebAssembly). Shipping a model just because training loss improves is not useful; it must win a 48+ game A/B against classical first.
+Generalization comparison on 17,963 samples from 200 unseen games (seed 77, start-game 5000, never used in training):
+
+| Model | Inputs | Val RMSE (own split) | Holdout RMSE | Holdout MAE | Holdout bias |
+| ----- | ------ | -------------------- | ------------ | ----------- | ------------ |
+| `hs-nnue-v3-distill-h128` (bundled) | 768 x 1 bucket, hidden 128 | 56.32 | **54.35** | **38.48** | -4.25 |
+| `hs-nnue-v2-distill-h128` (previous) | 768 x 1 bucket, hidden 128 | 56.98 (old split) | 54.99 | 39.79 | -4.30 |
+| King buckets, hidden 128 | 768 x 6 buckets, hidden 128 | 99.96 | 104.22 | 63.13 | -0.98 |
+| King buckets, hidden 32 | 768 x 6 buckets, hidden 32 | 100.17 | 101.88 | 67.05 | -2.99 |
+
+Notes on the NNUE experiments:
+
+- **King buckets fail at this data scale.** Both king-bucket models overfit: training RMSE fell to about 6-10 cp while validation stayed near 100 cp. Each of the 6 buckets sees only about one sixth of the 91k training positions. A much larger dataset (millions of positions) and stronger regularization would be needed before this architecture can pay off. They were not bundled.
+- **Old model on the new validation split:** the old `hs-nnue-v2` model scored RMSE 47.72 on the new run's validation split. That split is not clean for the old model because the old training data came from games with overlapping seeds and ids. The fresh holdout above (seed 77) is the fair comparison; there the new model is slightly better (54.35 vs 54.99 RMSE).
+- **Play matches (100 ms, 48 games, 2 shards, same engine on both sides):** new NNUE vs classical **13/48 = 27.1% ±6.4%** (2-22-24; candidate depth 10.72 vs 11.74, 51,002 vs 118,170 nodes/move). New NNUE vs previous NNUE **26.5/48 = 55.2% ±7.2%** (12-29-7; depths 10.27 vs 10.25). The model-vs-model score is about 0.7 standard errors above 50%; it agrees with the small holdout gain, but the match alone does not prove it. NNUE stays off by default because it is still far weaker than the classical evaluation and slower.
+- **Validation (`bun scripts/nnue-validate.mjs`):** all checks pass. Runtime inference equals the trainer reference on 507 positions (0 mismatches); accumulators match full refresh over 210 played positions (maxDiff 0); antisymmetry 507 tested, 0 violations; corrupted/wrong models rejected and fallback verified; the synthetic version 2 model (6 buckets, hidden 8) decodes, matches the reference and keeps exact accumulators over 19 positions including a king walk across bucket borders. Agreement with classical on 500 validation positions: RMSE 60.04, MAE 45.66, bias -5.48, max 207 cp. Fixed-depth-9 speed on this VM: classical 909,292 nps, NNUE 469,842 nps (about 0.52x; earlier runs 0.54x and 0.59x).
+- **Why no bigger default NNUE yet:** 768 piece-square inputs still cannot express mobility, king safety and pawn structure well enough; label agreement is about 54-60 cp RMSE; king buckets need far more data; inference needs fused updates or WebAssembly to close the speed gap. Keep it off until it wins a 48+ game A/B against the classical evaluation.
 
 Training pipeline (Bun scripts):
 
 - `scripts/nnue-data.mjs` — reproducible data generation (`distill`: labels positions with the classical eval; `selfplay`: labels with engine search scores), seeded openings, game ids, JSONL `{game, ply, fen, cp}`. When several seed files are combined, pass `--start-game` (0, 320, 640, ...) so every game id is unique across files.
-- `scripts/nnue-train.mjs` — cleaning, exact-FEN dedupe, game-level split, Adam + cosine LR, weight projection to the int8 range, per-epoch train/val RMSE, checkpoints, metrics, optional export.
-- `scripts/nnue-export.mjs` — quantizes a checkpoint and writes `src/lib/hs/nnue_weights.ts`.
-- `scripts/nnue-validate.mjs` — model validation, runtime-vs-reference inference, accumulator consistency, antisymmetry, fallback and speed checks (all pass).
-- `scripts/nnue-core.mjs` — shared features, reference float/integer inference, quantization and encoding.
+- `scripts/nnue-train.mjs` — cleaning, exact-FEN dedupe, game-level split, Adam + cosine LR, weight projection to the int8 range, per-epoch train/val RMSE, checkpoints, metrics, optional export. `--buckets` accepts 1 (version 1) or 6 (version 2 king buckets).
+- `scripts/nnue-export.mjs` — quantizes a checkpoint and writes `src/lib/hs/nnue_weights.ts`; re-measures integer val RMSE.
+- `scripts/nnue-validate.mjs` — model validation, runtime-vs-reference inference, accumulator consistency, bucket checks, antisymmetry, fallback and speed checks.
+- `scripts/nnue-core.mjs` — shared features (version 1 and 6-bucket version 2), reference float/integer inference, quantization and encoding.
 
 Data and runs live in the ignored `.anchors/` folder and are not part of the repository.
 
+## Previous rounds (kept for history)
+
+- Round 3 (commit `c97ac31`, `0480f6a`): correctness fixes (en passant, dead positions, fifty-move vs checkmate, PV tails, clock fallback scores, LMR history slot), clock time management (`time.ts`), exact speedups (check status passed down, shift in king danger, shared search buffers, cached NNUE flag), 42 tests. A/B vs the previous engine: 47.9% and 54.2% (pooled 51.0%); vs Stockfish 19 dial 2900: 32.3% fresh (pooled 30.2%); vs full strength: 6.3% fresh (pooled 5.2%).
+- Round 2 (`9917daa`): two evaluation bug fixes (inverted king-attack sign, missing NW/SE king-zone squares), search state fixes, and exact speedups (quiescence SEE pre-filter, faster `isSquareAttacked`, inlined popcount, about 4-5% faster at fixed depth). The bug-fix build scored 62.5% against `9917daa`.
+- Earlier rounds: bitboard rewrite, LMR start move, passed-pawn king proximity, NNUE subsystem and training pipeline built and validated. Full history and rejected experiments: `AGENTS.md`.
+
+Tested and removed across rounds: continuation history (50.0%), piece "threats" eval terms (46.9%), losing-capture demotion (pooled 48.4%, 9% slower), LMR coefficient 0.65 -> 0.80 (53.1%), check-preserving futility/LMP pruning (49.0%), transposition table 2^22 entries (45.8%), bulk-mask evaluator rewrite (0.92x speed), king-distance lookup table (0.96x).
+
 ## Opening play
 
-There is no opening book. Horizon plays openings from its search and evaluation (piece-square tables, center control, development, king safety). It works fully offline and needs no network or paid service. No book was added because there is no measured evidence that one is needed for strength, and the engine must stay small and independent.
+There is no opening book. Horizon plays openings from its search and evaluation (piece-square tables, center control, development, king safety). It works fully offline and needs no network or paid service. No book was added because no independent, legally usable book was supplied; a small book has no measured strength evidence here, and fixed-time-per-move matches would not show its main benefit (saving time on the clock). The engine stays small and independent.
 
 ## Endgame strength
 
@@ -111,30 +107,33 @@ Endgame knowledge is part of the classical evaluation: endgame piece-square tabl
 
 ## Features
 
-- Bitboard board (64 squares, two 32-bit halves per bitboard), precomputed attack and ray tables, Zobrist hashing (an ep square is hashed only when capture is possible), legal move generation, castling, en passant, promotion, repetition and draw detection (fifty-move rule, dead positions), make/unmake with full state restore.
-- Tapered classical evaluation: material, piece-square tables, passed/doubled/isolated/connected pawns, pawn threats, knight outposts, bishop pair, mobility, rook files and seventh rank, king shield, king-attack units, passed-pawn king proximity, tempo.
+- Bitboard board (64 squares, two 32-bit halves per bitboard), precomputed attack and ray tables, independent 64-bit Zobrist hashing (an ep square is hashed only when capture is possible; counter + non-linear mixer per key half), legal move generation, castling, en passant, promotion, repetition and draw detection (fifty-move rule, dead positions), make/unmake with full state restore.
+- Tapered classical evaluation: material, piece-square tables, passed/doubled/isolated/connected pawns, pawn threats, knight outposts, bishop pair, mobility, rook files and seventh rank, king shield, king-attack units, passed-pawn king proximity, tempo. Exact direct-mapped evaluation cache (2^18 entries); cached insufficient-material test.
 - Search: iterative deepening alpha-beta, aspiration windows, principal variation search, MultiPV, a transposition table shared across moves (2^21 entries, about 27 MB), null-move pruning, reverse futility pruning, razoring, futility and late-move pruning, static exchange evaluation, late-move reductions, killer/history/countermove ordering, quiescence search with transposition table, check extension.
 - Time management: fixed time per move or clock time with increment and optional moves-to-go; always returns a completed legal best move.
+- Optional NNUE evaluation (off by default): version 1 and version 2 (king buckets) model support, incremental accumulators, quantized integer inference, validated model loading.
 - Runs in a browser Web Worker (`src/lib/hs/worker.ts`; wrapper and types in `src/lib/engine.ts`).
 
 ## Files
 
-- `src/lib/hs/board.ts` — bitboard board, move generation, hash, repetition and draw rules, NNUE accumulator hooks.
+- `src/lib/hs/board.ts` — bitboard board, move generation, hash, repetition and draw rules, insufficient-material cache, NNUE accumulator hooks.
 - `src/lib/hs/tables.ts` — material and piece-square tables.
-- `src/lib/hs/eval.ts` — classical position scoring and NNUE/classical switch.
-- `src/lib/hs/nnue.ts` — NNUE features, model validation, accumulators, integer inference.
-- `src/lib/hs/nnue_weights.ts` — bundled quantized model (generated by the training pipeline).
+- `src/lib/hs/eval.ts` — classical position scoring, exact evaluation cache, NNUE/classical switch.
+- `src/lib/hs/nnue.ts` — NNUE features (version 1 and 6-bucket version 2), model validation, accumulators, integer inference.
+- `src/lib/hs/nnue_weights.ts` — bundled quantized model `hs-nnue-v3-distill-h128` (generated by the training pipeline).
 - `src/lib/hs/search.ts` — transposition table, static exchange evaluation and search.
 - `src/lib/hs/time.ts` — move-time allocation from a fixed limit or clock + increment.
 - `src/lib/hs/worker.ts` — browser Web Worker entry point.
-- `src/lib/hs/hs.test.ts` — engine tests (42, including the Web Worker message protocol, stale-accumulator refresh, rules edge cases, evaluation symmetry and time allocation).
+- `src/lib/hs/hs.test.ts` — engine tests (46, including the Web Worker message protocol, stale-accumulator refresh, rules edge cases, evaluation symmetry, Zobrist keys, eval cache, insufficient-material cache, king-bucket accumulators and time allocation).
 - `src/lib/engine.ts` — worker wrapper and result/option types.
 - `scripts/benchmark-engine.mjs` — quick tactic and speed check.
+- `scripts/verify.mjs` — random playouts vs chess.js (legal moves, hash, eval symmetry, make/unmake) and NNUE accumulator check.
+- `scripts/perft.mjs` — deep perft on standard positions with make/unmake restore checks.
 - `scripts/nnue-core.mjs`, `scripts/nnue-data.mjs`, `scripts/nnue-train.mjs`, `scripts/nnue-export.mjs`, `scripts/nnue-validate.mjs` — NNUE training pipeline.
 - `scripts/sf-arena.mjs` — match runner against Stockfish 19 (development only).
 - `scripts/ab-arena.mjs` — A/B match runner against a saved engine copy (development only).
 - `scripts/snapshot-baseline.sh` — saves the current engine into `.anchors/hs-baseline/` for an A/B match.
-- `REPORT.md` — latest measurement report (December 21, 2026): fresh A/B and Stockfish matches, depth, speed, and all check results.
+- `REPORT.md` — this round's technical report: audit, changes, NNUE comparison, matches, speed, checks.
 
 ## Run
 
@@ -142,9 +141,11 @@ Needs [Bun](https://bun.sh) for the scripts.
 
 ```sh
 bun install
-bun run test          # engine tests (42)
+bun run test          # engine tests (46)
 bun run typecheck     # TypeScript check
 bun run benchmark     # tactic and speed check
+bun run verify        # random-play verification vs chess.js + NNUE accumulators
+bun run perft         # deep perft (PERFT_DEEP=1 for depth 5 on startpos and position 3)
 bun scripts/nnue-validate.mjs   # NNUE validation checks
 ```
 
@@ -160,9 +161,9 @@ searchPosition(fen, { wtime: 60000, btime: 60000, winc: 100, binc: 100, depth: 6
 ## Testing and benchmark methodology
 
 - Unit tests (`src/lib/hs/hs.test.ts`) are small, deterministic checks for rules, evaluation terms, search tactics, NNUE state and the worker protocol.
-- Perft: the engine's legal move generator is checked against the standard reference counts: start position, Kiwipete, position 3 (ep/pins), position 4 and its mirror (promotions/castling), position 5, and position 6, up to depth 4, and depth 5 on the start position and position 3. `makeMove`/`unmakeMove` is checked for exact state restore at every leaf.
-- Independent move-generation check: 300 random games against chess.js (20,788 positions) compare the full legal move lists.
-- Benchmark: a fixed-depth search (node count and best move) or a fixed-time search (depth and nodes per second). Because this VM is shared and noisy, speed comparisons use paired interleaved runs that alternate which build goes first, and exact changes must keep node counts identical.
+- Perft (`scripts/perft.mjs`): the engine's legal move generator is checked against the standard reference counts: start position, Kiwipete, position 3 (ep/pins), position 4 and its mirror (promotions/castling), position 5, and position 6, up to depth 4, and depth 5 on the start position and position 3 (`PERFT_DEEP=1`). `makeMove`/`unmakeMove` is checked for exact state restore at every leaf (6,723 checks, 0 errors).
+- Independent move-generation check (`scripts/verify.mjs`): 300 random games against chess.js (20,772 positions) compare the full legal move lists, the incremental hash against a full recompute and a fresh `Board(fen)`, mirror symmetry of the classical evaluation, and make/unmake state restore. A second pass with NNUE enabled plays 80 random games (4,738 positions) and checks the accumulators against a full refresh and a fresh board.
+- Benchmark: a fixed-depth search (node count and best move) or a fixed-time search (depth and nodes per second). Because this VM is shared and noisy, speed comparisons use paired interleaved runs that alternate which build goes first, and exact changes must keep node counts identical. Warm repeated-position benchmarks overstate the evaluation-cache gain for real games; cold single-search benchmarks and match node counts give the in-game rate.
 - Matches: `scripts/ab-arena.mjs` plays paired openings with both colours against a saved snapshot at equal time per move; `scripts/sf-arena.mjs` plays against Stockfish 19 with a fixed time per move. Scores are reported with one standard error and the number of games.
 
 ## Strength testing against Stockfish
@@ -203,28 +204,32 @@ The printed score is for the current engine. Save the baseline before you change
 NNUE training example:
 
 ```sh
-bun scripts/nnue-data.mjs --mode distill --games 320 --depth 4 --seed 1 --out .anchors/nnue-v2/distill-s0.jsonl
-bun scripts/nnue-train.mjs --data .anchors/nnue-v2/distill-s0.jsonl --hidden 128 --epochs 30 --batch 512 --lr 0.03 --seed 1 \
-  --out-dir .anchors/nnue-v2/run-h128 --name hs-nnue-v1-distill-h128
-bun scripts/nnue-export.mjs --run-dir .anchors/nnue-v2/run-h128 --out src/lib/hs/nnue_weights.ts
+bun scripts/nnue-data.mjs --mode distill --games 320 --depth 4 --seed 1 --start-game 0 --out .anchors/nnue-v3/distill-s0.jsonl
+bun scripts/nnue-train.mjs --data .anchors/nnue-v3/distill-s0.jsonl --hidden 128 --buckets 1 \
+  --epochs 24 --batch 512 --lr 0.03 --seed 1 \
+  --out-dir .anchors/nnue-v3/run-b1-h128 --name hs-nnue-v3-distill-h128
+bun scripts/nnue-export.mjs --run-dir .anchors/nnue-v3/run-b1-h128 --out src/lib/hs/nnue_weights.ts
 bun scripts/nnue-validate.mjs
 ```
+
+Use `--buckets 6` for a version 2 king-bucket model (data feature extraction and model shapes follow that flag).
 
 ## Known limitations
 
 - Horizon is still several plies shallower than full-strength Stockfish and its evaluation is much less accurate. It does not beat Stockfish.
-- 48-game matches have about ±7% noise; most small changes cannot be proven with 48 games.
+- 48-game matches have about ±7% noise near 50%; most small changes cannot be proven with 48 games. Use 96+ games for small terms.
 - No opening book, no endgame tablebases, no search threads (one browser worker, one search thread).
-- NNUE is experimental, slower and weaker than the classical evaluation; it stays off by default.
+- NNUE is experimental, slower and weaker than the classical evaluation; it stays off by default. Version 2 king buckets are implemented and validated but no king-bucket model is bundled because they overfit at the current data scale.
 - The transposition table does not store the halfmove clock (standard approximation), and the fifty-move rule is treated as a draw at halfmove 100 except when the last move is checkmate.
 - The deadline check runs every 512 nodes, so a search can overshoot its deadline by a very small amount. The engine still returns its last completed legal move.
+- The evaluation cache is 3 MiB of static module memory, allocated even when the engine only uses NNUE.
 
 ## Name and identifiers
 
 The project is called HORIZON (normal text: Horizon). It was renamed from HS Engine. The repository is now `lamansami7/Horizon`. The following identifiers keep the old name on purpose, so imports, saved models, match logs and baselines do not break:
 
 - the source folder `src/lib/hs/`, the test file `src/lib/hs/hs.test.ts`, and the search class `HsSearch`;
-- NNUE model ids (`hs-nnue-v1-distill-h128`, `hs-nnue-v2-distill-h128`) and the `hs-nnue-*` default trainer model names;
+- NNUE model ids (`hs-nnue-v1-distill-h128`, `hs-nnue-v2-distill-h128`, `hs-nnue-v3-distill-h128`) and the `hs-nnue-*` default trainer model names;
 - development-only harness tags: environment knobs `HS_MS`, `HS_DEPTH`, `HS_MULTIPV`, `HS_FRESH`, log labels `HS_AVG`, `HS(w)`, `HS(b)`, the `"HS no move"` reason string, and the baseline folder `.anchors/hs-baseline`.
 
 Product-facing text, comments, error messages, test suite names, docs and the package name use Horizon. The dev harness tags above are the only old labels left in tool output.
@@ -240,7 +245,8 @@ Product-facing text, comments, error messages, test suite names, docs and the pa
 
 ## Next steps toward the goal
 
-1. Push search depth and search quality: evaluation is still about 25% of search time. Try incremental evaluation or cheaper attack helpers, and validate search changes with 96+ game A/B matches (single changes only).
-2. NNUE: king-relative features (king buckets), much more high-depth self-play or distilled data, and faster accumulator updates (fused move updates or WebAssembly). Keep it off until it wins a 48+ game A/B against the classical evaluation.
-3. Evaluation accuracy: test one classical term at a time (for example king safety near open files, rook behind passed pawn, connected passed pawns) with 96+ games.
-4. Test at longer time controls and with real clock + increment handling, and consider adding a small fixed perft suite (for example Kiwipete depth 4 and position 3 depth 4) to the unit tests.
+1. Search depth and quality: Horizon still searches about 3.5 plies less deep than full-strength Stockfish at equal time. Profile after each change and validate search changes with 96+ game A/B matches (single changes only).
+2. NNUE: king buckets need far more training data (millions of positions) or stronger regularization before they pay off. Also needed: more accurate labels (deeper search), fused accumulator updates, and faster inference (WebAssembly) to close the speed gap. Keep it off until it wins a 48+ game A/B against the classical evaluation.
+3. Evaluation accuracy: test one classical term at a time (for example king safety near open files, passed-pawn support, piece coordination) with 96+ games. Connected passed pawns and rook behind passed pawn were rejected this round (46.9% in 48 games).
+4. Search experiments to test with care: candidate pruning/reduction tweaks beyond the ones already rejected, and better move ordering. Keep only changes that win repeated A/B matches.
+5. Longer time controls and real clock + increment matches; consider adding the deep perft cases (depth 5 on startpos and position 3) to the default test run.

@@ -1,11 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { Board, START_FEN, moveToUci } from "./board";
-import { evaluate, evaluateClassical, KING_ZONE_HI, KING_ZONE_LO, pawnAttackBits } from "./eval";
+import {
+  evaluate,
+  evaluateClassical,
+  evaluateClassicalFresh,
+  evalCacheHas,
+  KING_ZONE_HI,
+  KING_ZONE_LO,
+  pawnAttackBits,
+} from "./eval";
 import {
   decodeNnueModel,
   getNnueModel,
   installNnueModel,
   nnueActive,
+  nnueChecksum,
   nnueStatus,
   setNnueEnabled,
 } from "./nnue";
@@ -256,9 +265,10 @@ describe("Horizon NNUE subsystem", () => {
   it("loads the bundled model and rejects corrupted variants", () => {
     const model = getNnueModel();
     expect(model).not.toBeNull();
-    expect(model!.version).toBe(1);
+    expect(model!.version).toBe(NNUE_MODEL_META.version);
     expect(model!.hidden).toBe(NNUE_MODEL_META.hidden);
-    expect(model!.w1.length).toBe(768 * model!.hidden);
+    expect(model!.buckets).toBe((NNUE_MODEL_META as { buckets?: number }).buckets ?? 1);
+    expect(model!.w1.length).toBe(768 * model!.buckets * model!.hidden);
     expect(model!.w2.length).toBe(model!.hidden);
     expect(decodeNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 }).model).not.toBeNull();
     const flipped = (NNUE_MODEL_B64[4] === "A" ? "B" : "A") + NNUE_MODEL_B64.slice(1);
@@ -313,6 +323,70 @@ describe("Horizon NNUE subsystem", () => {
       expect(evaluate(w)).toBe(-evaluate(b));
     } finally {
       setNnueEnabled(false);
+    }
+  });
+
+  it("keeps king-bucket accumulators exact when a king crosses a bucket boundary", () => {
+    // Build a small synthetic version 2 model (6 king buckets, 8 hidden units)
+    // so this test exercises the bucket code paths even when the bundled model
+    // is a version 1 model.
+    const hidden = 8;
+    const buckets = 6;
+    const bytes = new Uint8Array(buckets * 768 * hidden + hidden);
+    for (let i = 0; i < bytes.length; i++) {
+      let x = Math.imul(i + 1, 2654435761) >>> 0;
+      x ^= x >>> 15;
+      bytes[i] = x & 0xff;
+    }
+    let raw = "";
+    for (let i = 0; i < bytes.length; i++) raw += String.fromCharCode(bytes[i]!);
+    const encoded = {
+      meta: { version: 2, name: "test-b6-h8", hidden, buckets, checksum: nnueChecksum(bytes) },
+      b64: btoa(raw),
+    };
+    expect(installNnueModel(encoded)).toBe(true);
+    expect(
+      decodeNnueModel({ meta: { ...encoded.meta, buckets: 1 }, b64: encoded.b64 }).model,
+    ).toBeNull();
+    setNnueEnabled(true);
+    try {
+      expect(getNnueModel()!.buckets).toBe(6);
+      const fen = "4k3/8/8/8/8/8/8/4K3 w - - 0 1";
+      const board = new Board(fen);
+      board.refreshAcc();
+      expect(board.checkAcc()).toBe(0);
+      // Kings walk across file and rank bucket boundaries (all moves legal).
+      const moves = [
+        "e1e2", "e8e7", "e2e3", "e7e6", "e3d4", "e6d6",
+        "d4c4", "d6c6", "c4b4", "c6b6", "b4a4", "b6a6",
+      ];
+      for (const uci of moves) {
+        const move = board.legalMoves().find((m) => moveToUci(m) === uci);
+        expect(move, uci).toBeDefined();
+        expect(board.makeMove(move!)).toBe(true);
+        expect(board.checkAcc()).toBe(0);
+        const fresh = new Board(board.fen());
+        fresh.refreshAcc();
+        expect(evaluate(board)).toBe(evaluate(fresh));
+      }
+      while (board.histPly > 0) {
+        board.unmakeMove();
+        expect(board.checkAcc()).toBe(0);
+      }
+      expect(board.fen()).toBe(fen);
+      // Castling moves the king from the centre to a castled bucket.
+      const castle = new Board("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1");
+      castle.refreshAcc();
+      const oo = castle.legalMoves().find((m) => moveToUci(m) === "e1g1");
+      expect(oo).toBeDefined();
+      expect(castle.makeMove(oo!)).toBe(true);
+      expect(castle.checkAcc()).toBe(0);
+      const freshCastle = new Board(castle.fen());
+      freshCastle.refreshAcc();
+      expect(evaluate(castle)).toBe(evaluate(freshCastle));
+    } finally {
+      setNnueEnabled(false);
+      expect(installNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 })).toBe(true);
     }
   });
 
@@ -745,5 +819,86 @@ describe("Horizon time management", () => {
     const res = searchPosition(START_FEN, { wtime: 2000, winc: 0, depth: 64, multipv: 1 });
     expect(res.elapsedMs).toBeLessThan(1500);
     expect(legal.has(res.bestMove)).toBe(true);
+  });
+});
+
+describe("Horizon Zobrist hash and exact caches", () => {
+  it("uses independent 64-bit Zobrist keys", () => {
+    // These two positions had the same 64-bit key with the old linear xorshift
+    // generators: both key halves were correlated, so the effective key had
+    // only 32 bits of entropy.
+    const a = new Board("r3k2r/p1ppqpb1/bn2p1p1/3PN3/1p2P1n1/2N4p/PPPBBPPP/R4K1R b kq - 1 2");
+    const b = new Board("r1bq1rk1/pp2bppp/2n1pn2/3p4/3P4/1P1BPN2/P2NQPPP/R1B2RK1 b - - 0 9");
+    expect(a.hashLo === b.hashLo && a.hashHi === b.hashHi).toBe(false);
+    // No false collisions over deterministic random playouts. The hash covers
+    // pieces, side to move and castling rights, plus an ep square only when a
+    // capture is possible, so compare those fields.
+    const seen = new Map<string, string>();
+    for (let g = 0; g < 8; g++) {
+      const board = new Board(START_FEN);
+      let s = 0x1234567 + g * 7919;
+      const next = () => {
+        s = (Math.imul(s, 1103515245) + 12345) & 0x7fffffff;
+        return s / 0x80000000;
+      };
+      for (let ply = 0; ply < 60; ply++) {
+        const legal = board.legalMoves();
+        if (!legal.length) break;
+        expect(board.makeMove(legal[Math.floor(next() * legal.length)]!)).toBe(true);
+        const key = `${board.hashLo}:${board.hashHi}`;
+        const state = board.fen().split(" ").slice(0, 3).join(" ");
+        const prev = seen.get(key);
+        if (prev !== undefined) expect(prev).toBe(state);
+        seen.set(key, state);
+      }
+    }
+    expect(seen.size).toBeGreaterThan(250);
+  });
+
+  it("returns exact classical scores from the evaluation cache", () => {
+    const fen = "r1bq1rk1/pp2bppp/2n1pn2/2pp4/3P4/2PBPN2/PP1N1PPP/R1BQ1RK1 w - - 0 8";
+    const board = new Board(fen);
+    const fresh = evaluateClassicalFresh(board);
+    expect(evaluateClassical(board)).toBe(fresh);
+    expect(evalCacheHas(board)).toBe(true);
+    expect(evaluateClassical(board)).toBe(fresh);
+    // A child and its parent both get exact scores; unmake restores the parent.
+    const move = board.legalMoves()[0]!;
+    expect(board.makeMove(move)).toBe(true);
+    const childFresh = evaluateClassicalFresh(board);
+    expect(evaluateClassical(board)).toBe(childFresh);
+    board.unmakeMove();
+    expect(evaluateClassicalFresh(board)).toBe(fresh);
+    expect(evaluateClassical(board)).toBe(fresh);
+    // Random positions: cached scores equal fresh scores.
+    for (let i = 0; i < 40; i++) {
+      const b = new Board();
+      b.setPosition(fen, undefined);
+      const legal = b.legalMoves();
+      if (!legal.length) break;
+      expect(b.makeMove(legal[(i * 7) % legal.length]!)).toBe(true);
+      expect(evaluateClassical(b)).toBe(evaluateClassicalFresh(b));
+    }
+  });
+
+  it("keeps the cached insufficient-material result correct through captures and unmake", () => {
+    const fen = "4k3/8/8/8/8/8/4r3/3KR3 b - - 0 1";
+    const board = new Board(fen);
+    expect(board.isDrawByRule()).toBe(false);
+    // Black Rxe1+; White Kxe1 leaves only the two kings.
+    const rxe1 = board.legalMoves().find((m) => moveToUci(m) === "e2e1");
+    expect(rxe1).toBeDefined();
+    expect(board.makeMove(rxe1!)).toBe(true);
+    expect(board.isDrawByRule()).toBe(false);
+    const kxe1 = board.legalMoves().find((m) => moveToUci(m) === "d1e1");
+    expect(kxe1).toBeDefined();
+    expect(board.makeMove(kxe1!)).toBe(true);
+    expect(board.isInsufficientMaterial()).toBe(true);
+    expect(board.isDrawByRule()).toBe(true);
+    board.unmakeMove();
+    expect(board.isDrawByRule()).toBe(false);
+    board.unmakeMove();
+    expect(board.isDrawByRule()).toBe(false);
+    expect(board.fen()).toBe(fen);
   });
 });

@@ -23,15 +23,16 @@ const out = String(arg("out", "src/lib/hs/nnue_weights.ts"));
 const config = JSON.parse(readFileSync(join(runDir, "config.json"), "utf8"));
 const meta = JSON.parse(readFileSync(join(runDir, "metrics.json"), "utf8"));
 const hidden = config.hidden;
-const name = String(arg("name", config.name || `hs-nnue-v1-h${hidden}`));
+const buckets = config.buckets ?? 1;
+const name = String(arg("name", config.name || `hs-nnue-h${hidden}`));
 const raw = readFileSync(join(runDir, "checkpoint.bin"));
 const floats = new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4);
-const P1 = NNUE_INPUTS * hidden;
+const P1 = NNUE_INPUTS * buckets * hidden;
 if (floats.length !== P1 + hidden) throw new Error(`checkpoint size mismatch: ${floats.length} vs ${P1 + hidden}`);
 const w1f = floats.subarray(0, P1);
 const w2f = floats.subarray(P1);
 const q = quantize(w1f, w2f, hidden);
-const encoded = encodeModel({ w1q: q.w1q, w2q: q.w2q, hidden, name });
+const encoded = encodeModel({ w1q: q.w1q, w2q: q.w2q, hidden, name, buckets });
 
 // Re-measure integer validation RMSE on the stored validation split.
 let rmse = null;
@@ -45,7 +46,7 @@ try {
   let sum = 0;
   for (const line of lines) {
     const rec = JSON.parse(line);
-    const pred = forwardInt(rec.fen, undefined, q.w1q, q.w2q, hidden);
+    const pred = forwardInt(rec.fen, undefined, q.w1q, q.w2q, hidden, buckets);
     const err = pred - rec.cp;
     sumSq += err * err;
     sumAbs += Math.abs(err);
@@ -59,12 +60,13 @@ try {
   /* validation split is optional */
 }
 
-const note = `Exported by scripts/nnue-export.mjs from ${runDir} | ${name} | hidden=${hidden}` +
+const note = `Exported by scripts/nnue-export.mjs from ${runDir} | ${name} | hidden=${hidden} | buckets=${buckets}` +
   (rmse !== null ? ` | int val RMSE=${rmse.toFixed(2)} MAE=${mae.toFixed(2)} bias=${bias.toFixed(2)} cp (n=${nVal})` : "");
 writeFileSync(out, renderWeightsModule(encoded, note));
 const report = {
   name,
   hidden,
+  buckets,
   source: runDir,
   out,
   trainBest: { floatValRmse: meta.floatVal?.rmse, intValRmse: meta.intVal?.rmse, bestEpoch: meta.bestEpoch },
