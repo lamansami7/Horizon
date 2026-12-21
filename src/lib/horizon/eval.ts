@@ -9,7 +9,7 @@
 // Scores are centipawns. Internally `mg` and `eg` are white minus black; the
 // result is returned from the side-to-move perspective.
 
-import { nnueActive, nnueEvaluate } from "./nnue";
+import { nnueActive, nnueBlend, nnueEvaluate } from "./nnue";
 import {
   BISHOP,
   BLACK,
@@ -181,11 +181,19 @@ function kingDanger(units: number): number {
   return d;
 }
 
-/** Evaluation used by search: NNUE when enabled with a valid model, classical otherwise. */
+/**
+ * Evaluation used by search: NNUE when enabled with a valid model, classical
+ * otherwise. With a blend weight w = nnueBlend() in (0, 1) the result is
+ * (1 - w) * NNUE + w * classical (rounded); the default w = 0 is pure NNUE.
+ */
 export function evaluate(board: Board): number {
   if (nnueActive()) {
     const score = nnueEvaluate(board);
-    if (score !== null) return score;
+    if (score !== null) {
+      const w = nnueBlend();
+      if (w > 0) return Math.round((1 - w) * score + w * evaluateClassical(board));
+      return score;
+    }
   }
   return evaluateClassical(board);
 }

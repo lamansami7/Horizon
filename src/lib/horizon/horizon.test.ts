@@ -5,8 +5,12 @@ import {
   decodeNnueModel,
   getNnueModel,
   installNnueModel,
+  kingBucket,
   nnueActive,
+  nnueChecksum,
+  nnueFeature,
   nnueStatus,
+  setNnueBlend,
   setNnueEnabled,
 } from "./nnue";
 import { NNUE_MODEL_B64, NNUE_MODEL_META } from "./nnue_weights";
@@ -256,25 +260,58 @@ describe("Horizon NNUE subsystem", () => {
   it("loads the bundled model and rejects corrupted variants", () => {
     const model = getNnueModel();
     expect(model).not.toBeNull();
-    expect(model!.version).toBe(1);
+    expect(model!.version).toBe(NNUE_MODEL_META.version);
     expect(model!.hidden).toBe(NNUE_MODEL_META.hidden);
-    expect(model!.w1.length).toBe(768 * model!.hidden);
+    expect(model!.w1.length).toBe(768 * model!.buckets * model!.hidden);
     expect(model!.w2.length).toBe(model!.hidden);
-    // Bundled model ID was renamed to the HORIZON prefix; weights/checksum are unchanged.
-    expect(NNUE_MODEL_META.name).toBe("horizon-nnue-v2-distill-h128");
-    expect(model!.name).toBe("horizon-nnue-v2-distill-h128");
+    if (model!.version === 2) expect(model!.bias).not.toBeNull();
+    expect(model!.name).toBe(NNUE_MODEL_META.name);
     expect(decodeNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 }).model).not.toBeNull();
     // A pre-rename legacy model name still decodes and is reported under the canonical prefix.
     const legacy = decodeNnueModel({
-      meta: { ...NNUE_MODEL_META, name: "hs-nnue-v2-distill-h128" },
+      meta: { ...NNUE_MODEL_META, name: NNUE_MODEL_META.name.replace("horizon-nnue", "hs-nnue") },
       b64: NNUE_MODEL_B64,
     });
     expect(legacy.model).not.toBeNull();
-    expect(legacy.model!.name).toBe("horizon-nnue-v2-distill-h128");
+    expect(legacy.model!.name).toBe(NNUE_MODEL_META.name);
     expect(legacy.model!.checksum).toBe(model!.checksum);
     const flipped = (NNUE_MODEL_B64[4] === "A" ? "B" : "A") + NNUE_MODEL_B64.slice(1);
     expect(decodeNnueModel({ meta: NNUE_MODEL_META, b64: flipped }).model).toBeNull();
-    expect(decodeNnueModel({ meta: { ...NNUE_MODEL_META, version: 9 }, b64: NNUE_MODEL_B64 }).model).toBeNull();
+    expect(decodeNnueModel({ meta: { ...NNUE_MODEL_META, version: 99 }, b64: NNUE_MODEL_B64 }).model).toBeNull();
+    // Legacy v1 layout (768 absolute features, no bias) still decodes.
+    const bytes = new Uint8Array(768 * 8 + 8);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 37 + 11) & 0xff;
+    const v1 = decodeNnueModel({
+      meta: { version: 1, name: "horizon-nnue-v1-legacy-test", hidden: 8, checksum: nnueChecksum(bytes) },
+      b64: Buffer.from(bytes).toString("base64"),
+    });
+    expect(v1.model).not.toBeNull();
+    expect(v1.model!.buckets).toBe(1);
+    expect(v1.model!.bias).toBeNull();
+    // King-bucket indexing: mirrored king squares share a bucket; buckets stride by 768.
+    expect(kingBucket(4, 16)).toBe(kingBucket(3, 16)); // e1 and d1 mirror to the same zone
+    expect(kingBucket(0, 16)).toBe(kingBucket(7, 16)); // a1 and h1
+    expect(kingBucket(0, 16)).toBe(kingBucket(56, 16)); // a1 and a8 (rank mirrored)
+    expect(kingBucket(28, 1)).toBe(0);
+    expect(nnueFeature(0, 1, 0, 1)).toBe(768 + nnueFeature(0, 1, 0, 0));
+    // Perspective flip symmetry of feature indices (white pawn e2 vs black pawn e7).
+    expect(nnueFeature(0, 1, 12)).toBe(nnueFeature(1, 9, 52));
+    // Blend weight 1 is exactly the classical evaluation; 0 is pure NNUE. Reset afterwards.
+    const board = new Board("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1");
+    board.refreshAcc();
+    setNnueEnabled(true);
+    try {
+      const pure = evaluate(board);
+      setNnueBlend(1);
+      expect(evaluate(board)).toBe(evaluateClassical(board));
+      setNnueBlend(0.5);
+      expect(evaluate(board)).toBe(Math.round(0.5 * pure + 0.5 * evaluateClassical(board)));
+      setNnueBlend(0);
+      expect(evaluate(board)).toBe(pure);
+    } finally {
+      setNnueBlend(0);
+      setNnueEnabled(false);
+    }
   });
 
   it("keeps incremental accumulators equal to a full refresh and is antisymmetric", () => {

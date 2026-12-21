@@ -56,6 +56,10 @@ export type AnalyzeOptions = {
    * Kept for callers that request a clean decisive search.
    */
   fresh?: boolean;
+  /** Enable neural evaluation (classical stays the default when unset/false). */
+  nnue?: boolean;
+  /** Classical weight (0..1) when blending NNUE with classical evaluation; default 0 (pure NNUE). */
+  nnueBlend?: number;
 };
 
 function fenWhiteToMove(fen: string): boolean {

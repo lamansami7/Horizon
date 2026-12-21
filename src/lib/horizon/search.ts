@@ -40,7 +40,7 @@ import {
   type HistorySeed,
 } from "./board";
 import { evaluate as evaluate } from "./eval";
-import { nnueActive, setNnueEnabled } from "./nnue";
+import { nnueActive, setNnueBlend, setNnueEnabled } from "./nnue";
 import { allocateMoveTime } from "./time";
 
 const INF = 32000;
@@ -64,6 +64,8 @@ export type HorizonAnalyzeOptions = {
   fresh?: boolean;
   /** Enable neural evaluation for this and later searches (classical stays the default). */
   nnue?: boolean;
+  /** Classical weight (0..1) when blending NNUE with classical evaluation; default 0 (pure NNUE). Only used with nnue. */
+  nnueBlend?: number;
 };
 
 /** @deprecated Renamed to {@link HorizonAnalyzeOptions} in the HORIZON rename. Kept as a compatibility alias for existing importers. */
@@ -1065,6 +1067,7 @@ export function searchPosition(
   onInfo?: SearchInfo,
 ): EngineResult {
   if (options.nnue !== undefined) setNnueEnabled(options.nnue);
+  if (options.nnueBlend !== undefined) setNnueBlend(options.nnueBlend);
   const search = new HorizonSearch(fen, options.position);
   return search.analyze(options, onInfo);
 }

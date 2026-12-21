@@ -16,6 +16,7 @@ import {
   getNnueModel,
   nnueActive,
   nnueGeneration,
+  nnueKingBuckets,
   nnueRestoreAcc,
   nnueSaveAcc,
 } from "./nnue";
@@ -296,8 +297,11 @@ export class Board {
     this.repLo[0] = this.hashLo;
     this.repHi[0] = this.hashHi;
     this.nullDepth = 0;
-    // placePiece filled the accumulators from zero while NNUE was active.
-    this.accGen = nnueActive() ? nnueGeneration() : -1;
+    // King buckets depend on both king squares, which are only final now;
+    // rebuild the accumulators from scratch when NNUE is active so bucketed
+    // features are correct regardless of piece placement order above.
+    if (nnueActive()) this.refreshAcc();
+    else this.accGen = -1;
   }
 
   /** Toggle a piece on a square in every bitboard. */
@@ -319,7 +323,10 @@ export class Board {
     this.mgPsq += MG_TABLE[piece]![sq]!;
     this.egPsq += EG_TABLE[piece]![sq]!;
     this.phase += PHASE_W[piece & 7]!;
-    if (nnueActive()) addPieceToAcc(this.acc, piece, sq, 1);
+    if (nnueActive()) {
+      const [b0, b1] = nnueKingBuckets(this.kings);
+      addPieceToAcc(this.acc, piece, sq, 1, b0, b1);
+    }
   }
 
   /** Remove a piece from a square (bitboards and incremental totals). */
@@ -328,15 +335,19 @@ export class Board {
     this.mgPsq -= MG_TABLE[piece]![sq]!;
     this.egPsq -= EG_TABLE[piece]![sq]!;
     this.phase -= PHASE_W[piece & 7]!;
-    if (nnueActive()) addPieceToAcc(this.acc, piece, sq, -1);
+    if (nnueActive()) {
+      const [b0, b1] = nnueKingBuckets(this.kings);
+      addPieceToAcc(this.acc, piece, sq, -1, b0, b1);
+    }
   }
 
-  /** Recompute NNUE accumulators from scratch. */
+  /** Recompute NNUE accumulators from scratch (with the current king buckets). */
   refreshAcc(): void {
     this.acc.fill(0);
+    const [b0, b1] = nnueKingBuckets(this.kings);
     for (let sq = 0; sq < 64; sq++) {
       const p = this.board[sq]!;
-      if (p) addPieceToAcc(this.acc, p, sq, 1);
+      if (p) addPieceToAcc(this.acc, p, sq, 1, b0, b1);
     }
     this.accGen = nnueActive() ? nnueGeneration() : -1;
   }
@@ -346,9 +357,10 @@ export class Board {
     const m = getNnueModel();
     if (!m) return 0;
     const fresh = new Int16Array(2 * NNUE_MAX_H);
+    const [b0, b1] = nnueKingBuckets(this.kings);
     for (let sq = 0; sq < 64; sq++) {
       const p = this.board[sq]!;
-      if (p) addPieceToAcc(fresh, p, sq, 1);
+      if (p) addPieceToAcc(fresh, p, sq, 1, b0, b1);
     }
     let diff = 0;
     for (let p = 0; p < 2; p++) {
@@ -880,6 +892,9 @@ export class Board {
     if (!piece) return false;
     const type = typeOf(piece);
     const undoIndex = this.histPly;
+    // Mover's king bucket before the move (0 for bucket-less models); if a king
+    // move crosses a bucket boundary the accumulators are rebuilt below.
+    const bucketBefore = nnueActive() ? nnueKingBuckets(this.kings)[us]! : 0;
     if (nnueActive()) {
       if (this.accGen !== nnueGeneration()) this.refreshAcc();
       if (!this.undoAcc) {
@@ -1000,6 +1015,14 @@ export class Board {
     if (this.isSquareAttacked(this.kings[us]!, them)) {
       this.unmakeMove();
       return false;
+    }
+    // King-bucket features: every piece's feature index in the mover's
+    // perspective depends on the mover's king bucket. If this king move (or
+    // castling) crossed a bucket boundary, rebuild the accumulators with the
+    // new buckets. unmakeMove restores the pre-move copy saved above, so undo
+    // stays consistent. No-op for bucket-less (v1) models.
+    if (type === KING && nnueActive() && nnueKingBuckets(this.kings)[us]! !== bucketBefore) {
+      this.refreshAcc();
     }
     return true;
   }
