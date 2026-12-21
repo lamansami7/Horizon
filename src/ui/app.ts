@@ -67,10 +67,12 @@ function formatMs(ms: number): string {
 }
 
 export class App {
-  private readonly client: EngineClient;
+  private client: EngineClient;
   private game = new ChessGame();
 
   private engineReady = false;
+  private engineFailed = false;
+  private engineLoadError: string | null = null;
   private engineStatus: EngineStatus | null = null;
   private thinking = false;
   private selected: Square | null = null;
@@ -101,6 +103,7 @@ export class App {
   private readonly flipBtn = must<HTMLButtonElement>("flip-btn");
   private readonly turnIndicatorEl = must<HTMLSpanElement>("turn-indicator");
   private readonly engineBadgeEl = must<HTMLSpanElement>("engine-badge");
+  private readonly engineRetryBtn = must<HTMLButtonElement>("engine-retry-btn");
   private readonly themeToggleBtn = must<HTMLButtonElement>("theme-toggle");
   private readonly gameStatusEl = must<HTMLSpanElement>("game-status");
   private readonly thinkingEl = must<HTMLSpanElement>("thinking-indicator");
@@ -130,21 +133,55 @@ export class App {
   /* ----------------------------- engine lifecycle ----------------------------- */
 
   private async initEngine(): Promise<void> {
+    this.engineFailed = false;
+    this.engineLoadError = null;
+    this.engineRetryBtn.hidden = true;
     this.setBadge("loading", "Loading engine…");
     try {
       const status = await this.client.init();
       this.engineStatus = status;
       this.engineReady = true;
+      this.engineFailed = false;
+      this.engineLoadError = null;
+      this.engineError = null;
       this.setBadge("ready", "Engine ready");
       this.configureEvalOptions();
       this.applySettings(this.readSettings());
     } catch (error) {
       this.engineReady = false;
-      this.engineError =
-        error instanceof Error ? error.message : "Horizon could not load. Refresh to try again.";
+      this.engineFailed = true;
+      this.engineError = null;
+      const raw = error instanceof Error ? error.message : "Horizon could not load.";
+      this.engineLoadError = raw.replace(/\s*Refresh to try again\.?$/i, "") || "Horizon could not load.";
       this.setBadge("error", "Engine unavailable");
       this.renderAll();
     }
+  }
+
+  /** Recreate the worker after a load failure so the user can try again in-page. */
+  private retryEngine(): void {
+    if (this.engineReady) return;
+    this.client.destroy();
+    this.client = new EngineClient(new Engine());
+    this.engineStatus = null;
+    this.engineReady = false;
+    this.engineFailed = false;
+    this.engineLoadError = null;
+    this.engineError = null;
+    this.thinking = false;
+    this.engineRetryBtn.hidden = true;
+    this.renderAll();
+    void this.initEngine();
+  }
+
+  private nnueBlend(): number {
+    return this.engineStatus?.nnue.blend ?? NNUE_BLEND;
+  }
+
+  private engineNotReadyNotice(): string {
+    return this.engineFailed
+      ? "Horizon is not loaded. Press Retry engine."
+      : "Horizon is still loading…";
   }
 
   private configureEvalOptions(): void {
@@ -152,16 +189,17 @@ export class App {
     const nnueOption = this.evalSelect.querySelector<HTMLOptionElement>('option[value="nnue"]');
     if (!status) return;
     const nnue = status.nnue;
+    const blend = this.nnueBlend();
     if (nnueOption) {
       nnueOption.disabled = !nnue.available;
       nnueOption.textContent = nnue.available
-        ? `NNUE + classical (blend ${NNUE_BLEND})`
+        ? `NNUE + classical (blend ${blend})`
         : `NNUE unavailable (${nnue.reason || "model error"})`;
     }
     if (nnue.available) {
       this.evalNoteEl.textContent = `Default: classical HCE. NNUE uses bundled ${
         nnue.name || "Horizon NNUE"
-      } (${nnue.hidden} hidden, ${nnue.buckets} buckets, blend ${NNUE_BLEND}).`;
+      } (${nnue.hidden} hidden, ${nnue.buckets} buckets, blend ${blend}).`;
     } else {
       this.evalSelect.value = "classical";
       this.evalNoteEl.textContent = `NNUE model unavailable: ${
@@ -194,7 +232,7 @@ export class App {
 
   private applySettings(settings: Settings): void {
     if (!this.engineReady) {
-      this.flashNotice("Horizon is still loading…");
+      this.flashNotice(this.engineNotReadyNotice());
       return;
     }
     if (settings.evalMode === "nnue" && !this.engineStatus?.nnue.available) {
@@ -215,7 +253,7 @@ export class App {
 
   private restartGame(): void {
     if (!this.engineReady) {
-      this.flashNotice("Horizon is still loading…");
+      this.flashNotice(this.engineNotReadyNotice());
       return;
     }
     const settings = this.activeSettings;
@@ -361,6 +399,7 @@ export class App {
       moves: this.game.historyUci(),
       movetime: this.activeSettings.movetime,
       evalMode: this.activeSettings.evalMode,
+      nnueBlend: this.nnueBlend(),
     };
     this.thinking = true;
     this.searchInfo = null;
@@ -426,7 +465,7 @@ export class App {
 
   private handleNewGame(): void {
     if (!this.engineReady) {
-      this.flashNotice("Horizon is still loading…");
+      this.flashNotice(this.engineNotReadyNotice());
       return;
     }
     this.applySettings(this.readSettings());
@@ -506,6 +545,7 @@ export class App {
       }
     }
     this.boardEl.innerHTML = parts.join("");
+    this.boardEl.classList.toggle("thinking", this.thinking || !this.engineReady);
   }
 
   private renderPlayers(): void {
@@ -521,7 +561,7 @@ export class App {
     const active = this.game.turn() === color && !status.over;
     const mode =
       this.activeSettings.evalMode === "nnue"
-        ? `NNUE ${NNUE_BLEND} blend`
+        ? `NNUE ${this.nnueBlend()} blend`
         : "classical evaluation";
     el.className = `player-strip${active ? " active" : ""}`;
     el.innerHTML = `
@@ -549,7 +589,7 @@ export class App {
     } else if (status.kind === "check") {
       statusText = `Check — ${colorLabel(turn)} to move`;
     } else if (!this.engineReady) {
-      statusText = "Loading engine…";
+      statusText = this.engineFailed ? "Engine unavailable" : "Loading engine…";
     } else {
       statusText = `${colorLabel(turn)} to move — ${
         turn === this.playerColor ? "your move" : "Horizon to move"
@@ -558,18 +598,25 @@ export class App {
     this.gameStatusEl.textContent = statusText;
     this.gameStatusEl.className = `status-pill${
       status.over ? " over" : status.kind === "check" ? " check" : ""
-    }${!status.over && turn === this.playerColor ? " your-turn" : ""}`;
+    }${!status.over && this.engineReady && turn === this.playerColor ? " your-turn" : ""}${
+      !this.engineReady && this.engineFailed ? " error" : ""
+    }`;
 
     this.turnIndicatorEl.textContent = status.over
       ? `${status.title} · ${status.detail}`
-      : `${colorLabel(turn)} to move`;
+      : !this.engineReady
+        ? this.engineFailed
+          ? "Engine unavailable"
+          : "Loading engine…"
+        : `${colorLabel(turn)} to move`;
 
     this.thinkingEl.hidden = !this.thinking;
     this.thinkingEl.innerHTML = this.thinking
       ? `<span class="spinner" aria-hidden="true"></span>Horizon is thinking`
       : "";
 
-    this.undoBtn.disabled = !this.game.canUndo(this.playerColor);
+    this.undoBtn.disabled = !this.engineReady || !this.game.canUndo(this.playerColor);
+    this.engineRetryBtn.hidden = !this.engineFailed;
     this.retryBtn.hidden = !(
       this.engineError &&
       !this.thinking &&
@@ -580,6 +627,9 @@ export class App {
 
     if (this.engineError) {
       this.noticeEl.textContent = this.engineError;
+      this.noticeEl.classList.add("error");
+    } else if (this.engineFailed) {
+      this.noticeEl.textContent = `${this.engineLoadError ?? "Horizon could not load."} Press Retry engine or reload the page.`;
       this.noticeEl.classList.add("error");
     } else {
       this.noticeEl.textContent = this.noticeText;
@@ -615,6 +665,11 @@ export class App {
   private renderSearchInfo(): void {
     if (this.engineError) {
       this.searchInfoEl.textContent = "Engine error";
+      this.pvLineEl.textContent = "";
+      return;
+    }
+    if (this.engineFailed) {
+      this.searchInfoEl.textContent = "Horizon could not load.";
       this.pvLineEl.textContent = "";
       return;
     }
@@ -706,6 +761,7 @@ export class App {
     this.newGameBtn.disabled = !this.engineReady;
     this.restartBtn.disabled = !this.engineReady;
     this.resultNewGameBtn.disabled = !this.engineReady;
+    this.engineRetryBtn.hidden = !this.engineFailed;
   }
 
   /* --------------------------------- events ---------------------------------- */
@@ -735,6 +791,7 @@ export class App {
       this.renderAll();
       this.requestEngineMove();
     });
+    this.engineRetryBtn.addEventListener("click", () => this.retryEngine());
     this.flipBtn.addEventListener("click", () => {
       this.flipped = !this.flipped;
       this.renderAll();
@@ -786,5 +843,7 @@ export class App {
       "aria-label",
       theme === "dark" ? "Switch to light theme" : "Switch to dark theme",
     );
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (meta) meta.content = theme === "dark" ? "#0b1220" : "#f2efe7";
   }
 }

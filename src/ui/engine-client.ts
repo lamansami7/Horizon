@@ -27,12 +27,18 @@ export type MoveRequest = {
   moves: string[];
   movetime: number;
   evalMode: EvalMode;
+  /** NNUE blend from the loaded model metadata; falls back to the engine status or 0.5. */
+  nnueBlend?: number;
 };
 
+/** Fallback blend only: the worker reports the loaded model's metadata blend in its status. */
 export const NNUE_BLEND = 0.5;
 
 /** Build search options for the worker. The default evaluation stays classical. */
-export function buildAnalyzeOptions(req: MoveRequest): AnalyzeOptions {
+export function buildAnalyzeOptions(
+  req: MoveRequest,
+  modelBlend = NNUE_BLEND,
+): AnalyzeOptions {
   const options: AnalyzeOptions = {
     movetime: Math.max(50, Math.round(req.movetime)),
     depth: 64,
@@ -40,7 +46,7 @@ export function buildAnalyzeOptions(req: MoveRequest): AnalyzeOptions {
     position: { initialFen: req.initialFen, moves: [...req.moves] },
     nnue: req.evalMode === "nnue",
   };
-  if (req.evalMode === "nnue") options.nnueBlend = NNUE_BLEND;
+  if (req.evalMode === "nnue") options.nnueBlend = req.nnueBlend ?? modelBlend;
   return options;
 }
 
@@ -80,7 +86,8 @@ export class EngineClient {
     const gen = ++this.generation;
     let result: EngineResult;
     try {
-      result = await this.engine.analyze(req.fen, buildAnalyzeOptions(req), (info) => {
+      const blend = this.statusInfo?.nnue.blend ?? NNUE_BLEND;
+      result = await this.engine.analyze(req.fen, buildAnalyzeOptions(req, blend), (info) => {
         if (gen === this.generation) onInfo?.(info);
       });
     } catch (error) {

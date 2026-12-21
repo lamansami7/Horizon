@@ -15,12 +15,12 @@ bun install
 bun run dev       # local dev server (Vite, port 5173)
 bun run build     # production build in dist/
 bun run preview   # serve the production build
-bun run test      # 76 tests: 52 engine + 24 interface
+bun run test      # 78 tests: 52 engine + 26 interface
 ```
 
-The interface has click-to-move with legal-move hints, last-move and check highlights, promotion picker, castling, en passant, check/checkmate/stalemate/draw detection, choice of White or Black, thinking time (0.5-5 s), New Game / Undo / Restart, board flip, algebraic move list, live search information (depth, score, nodes, NPS, PV, thinking time), engine errors with a Retry move button, dark/light theme, and a responsive layout for desktop, Chromebook and mobile. New Game, Restart and Undo stop the running search, and stale worker replies are ignored.
+The interface has click-to-move with legal-move hints, last-move and check highlights, promotion picker, castling, en passant, check/checkmate/stalemate/draw detection, choice of White or Black, thinking time (0.5-5 s), New Game / Undo / Restart, board flip, algebraic move list, live search information (depth, score, nodes, NPS, PV, thinking time), engine errors with a Retry move button, a complete Engine unavailable state with an in-page Retry engine button, dark/light theme, and a responsive layout for desktop, Chromebook and mobile. New Game, Restart and Undo stop the running search, and stale worker replies are ignored.
 
-Evaluation defaults to the engine default (classical HCE). The Evaluation selector can switch to the bundled NNUE model `hs-nnue-v4-static-b6-h32` with its metadata default blend 0.5; if the model is not available the option is disabled and explained instead of silently falling back. The full NNUE code and model files are unchanged.
+Evaluation defaults to the engine default (classical HCE). The Evaluation selector can switch to the bundled NNUE model `hs-nnue-v4-static-b6-h32` with its metadata default blend 0.5 (read from the worker's status reply, not hard-coded); if the model is not available the option is disabled and explained instead of silently falling back. The full NNUE code and model files are unchanged.
 
 Production build size: about 171 KB compressed (main JS 19 KB, CSS 4 KB, Web Worker 148 KB including the quantized NNUE model; 240 KB raw worker). Tested in Chromium at 1366x768 and 390x844; with 4x CPU slowdown as a low-power Chromebook proxy, engine ready took 0.77 s, a 1-second move search replied in about 1.2 s (depth 14), and Flip board responded in 39 ms. This is a proxy, not a physical Chromebook test.
 
@@ -178,7 +178,7 @@ Endgame knowledge is part of the classical evaluation: endgame piece-square tabl
 - `src/ui/app.ts` — interface controller: board events, controls, promotion and result overlays, status, move list, theme.
 - `src/ui/chess-game.ts` — chess.js rules and SAN wrapper; validates player moves and engine UCI moves.
 - `src/ui/engine-client.ts` — Web Worker search controller with cancellation and stale-result rejection.
-- `src/ui/chess-game.test.ts`, `src/ui/engine-client.test.ts` — interface tests (15 rules/undo/status, 9 worker/request handling).
+- `src/ui/chess-game.test.ts`, `src/ui/engine-client.test.ts` — interface tests (15 rules/undo/status, 11 worker/request handling, metadata blend and late replies).
 - `public/favicon.svg`, `screenshots/` — page icon and interface screenshots.
 - `scripts/benchmark-engine.mjs` — quick tactical suite (mates, promotion, hanging piece, opening search) and speed check.
 - `scripts/verify.mjs` — random playouts vs chess.js (legal moves, hash, eval symmetry, make/unmake) and NNUE accumulator check.
@@ -198,7 +198,7 @@ Needs [Bun](https://bun.sh) for the scripts.
 
 ```sh
 bun install
-bun run test          # all tests (76: 52 engine + 15 game rules + 9 engine client)
+bun run test          # all tests (78: 52 engine + 15 game rules + 11 engine client)
 bun run typecheck     # TypeScript check
 bun run dev           # browser interface at http://localhost:5173
 bun run build         # production build for the browser interface (dist/)

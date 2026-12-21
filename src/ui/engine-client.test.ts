@@ -73,15 +73,17 @@ type Pending = {
 };
 
 class FakeEngine implements EngineLike {
+  statusValue: EngineStatus = status();
   readyCalls = 0;
   analyzeCalls: { fen: string; opts: AnalyzeOptions }[] = [];
   stopCount = 0;
   destroyCount = 0;
   pending: Pending | null = null;
+  resolveOnStop = true;
 
   async ready(): Promise<EngineStatus> {
     this.readyCalls++;
-    return status();
+    return this.statusValue;
   }
 
   analyze(
@@ -100,7 +102,7 @@ class FakeEngine implements EngineLike {
   stop(): void {
     this.stopCount++;
     const pending = this.pending;
-    if (pending) {
+    if (pending && this.resolveOnStop) {
       this.pending = null;
       pending.resolve(emptyResult());
     }
@@ -141,6 +143,23 @@ describe("buildAnalyzeOptions", () => {
     expect(opts.nnueBlend).toBe(NNUE_BLEND);
     expect(opts.nnueBlend).toBe(0.5);
     expect(opts.movetime).toBe(2000);
+  });
+
+  it("uses the model metadata blend when supplied instead of the fallback", async () => {
+    expect(buildAnalyzeOptions({ ...request, evalMode: "nnue", nnueBlend: 0.35 }).nnueBlend).toBe(
+      0.35,
+    );
+    expect(buildAnalyzeOptions({ ...request, evalMode: "nnue" }, 0.25).nnueBlend).toBe(0.25);
+
+    const fake = new FakeEngine();
+    fake.statusValue = status();
+    fake.statusValue.nnue.blend = 0.35;
+    const client = new EngineClient(fake);
+    await client.init();
+    const promise = client.getMove({ ...request, evalMode: "nnue" });
+    expect(fake.analyzeCalls[0]!.opts.nnueBlend).toBe(0.35);
+    fake.finish(result("e2e4"));
+    await promise;
   });
 
   it("copies move history and clamps very small time budgets", () => {
@@ -206,6 +225,24 @@ describe("EngineClient", () => {
     expect(await first).toBeNull();
     fake.finish(result("e7e5", "-0.15"));
     expect((await second)?.bestMove).toBe("e7e5");
+    expect(fake.analyzeCalls).toHaveLength(2);
+  });
+
+  it("drops a late result after cancel and runs the next search normally", async () => {
+    const fake = new FakeEngine();
+    const client = new EngineClient(fake);
+    await client.init();
+    fake.resolveOnStop = false;
+    const first = client.getMove(request);
+    const pending = fake.pending!;
+    client.cancel();
+    // A late worker reply arrives after the cancel (e.g. restart/undo during thinking).
+    pending.resolve(result("e2e4", "+9.99"));
+    expect(await first).toBeNull();
+    fake.resolveOnStop = true;
+    const next = client.getMove({ ...request, fen: "after-restart" });
+    fake.finish(result("d2d4", "+0.20"));
+    expect((await next)?.bestMove).toBe("d2d4");
     expect(fake.analyzeCalls).toHaveLength(2);
   });
 
