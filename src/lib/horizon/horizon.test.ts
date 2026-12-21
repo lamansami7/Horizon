@@ -260,7 +260,18 @@ describe("Horizon NNUE subsystem", () => {
     expect(model!.hidden).toBe(NNUE_MODEL_META.hidden);
     expect(model!.w1.length).toBe(768 * model!.hidden);
     expect(model!.w2.length).toBe(model!.hidden);
+    // Bundled model ID was renamed to the HORIZON prefix; weights/checksum are unchanged.
+    expect(NNUE_MODEL_META.name).toBe("horizon-nnue-v2-distill-h128");
+    expect(model!.name).toBe("horizon-nnue-v2-distill-h128");
     expect(decodeNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 }).model).not.toBeNull();
+    // A pre-rename legacy model name still decodes and is reported under the canonical prefix.
+    const legacy = decodeNnueModel({
+      meta: { ...NNUE_MODEL_META, name: "hs-nnue-v2-distill-h128" },
+      b64: NNUE_MODEL_B64,
+    });
+    expect(legacy.model).not.toBeNull();
+    expect(legacy.model!.name).toBe("horizon-nnue-v2-distill-h128");
+    expect(legacy.model!.checksum).toBe(model!.checksum);
     const flipped = (NNUE_MODEL_B64[4] === "A" ? "B" : "A") + NNUE_MODEL_B64.slice(1);
     expect(decodeNnueModel({ meta: NNUE_MODEL_META, b64: flipped }).model).toBeNull();
     expect(decodeNnueModel({ meta: { ...NNUE_MODEL_META, version: 9 }, b64: NNUE_MODEL_B64 }).model).toBeNull();

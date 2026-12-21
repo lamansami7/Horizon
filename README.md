@@ -10,7 +10,7 @@ This repo is for maximum playing strength only. The engine must play like a ches
 
 Horizon does not beat full-strength Stockfish yet. Work is in progress.
 
-Measured with the final build of this round (commit `0480f6a`), 48 games per match, both colours, 2 shards. The Stockfish matches use Stockfish 19 at 250 ms per move with Horizon's default depth cap of 12 (`HS_DEPTH=12`). The A/B uses 100 ms per move with no depth cap:
+Measured with the final build of this round (commit `0480f6a`), 48 games per match, both colours, 2 shards. The Stockfish matches use Stockfish 19 at 250 ms per move with Horizon's default depth cap of 12 (`HORIZON_DEPTH=12`). The A/B uses 100 ms per move with no depth cap:
 
 | Opponent | Fresh run (Dec 21, 2026) | Earlier run of the same build | Pooled (96 games) |
 | -------- | ------------------------ | ----------------------------- | ----------------- |
@@ -42,8 +42,8 @@ Rules and state fixes (each has a regression test):
 
 Time management:
 
-- New `src/lib/hs/time.ts` with `allocateMoveTime`. A fixed `movetime` takes priority. Otherwise the allocator uses the side-to-move clock (`wtime`/`btime`), increment (`winc`/`binc`) and optional `movestogo`: `clock / moves + 0.8 * inc`, with 30 moves to go by default (max 50), never more than half of the remaining clock, and at least 1 ms.
-- `HsAnalyzeOptions` (search) and `AnalyzeOptions` (`src/lib/engine.ts`) accept `wtime`, `btime`, `winc`, `binc`, `movestogo`; `movetime` is now optional. The browser wrapper's hung-worker timeout uses the same allocation.
+- New `src/lib/horizon/time.ts` with `allocateMoveTime`. A fixed `movetime` takes priority. Otherwise the allocator uses the side-to-move clock (`wtime`/`btime`), increment (`winc`/`binc`) and optional `movestogo`: `clock / moves + 0.8 * inc`, with 30 moves to go by default (max 50), never more than half of the remaining clock, and at least 1 ms.
+- `HorizonAnalyzeOptions` (search) and `AnalyzeOptions` (`src/lib/engine.ts`) accept `wtime`, `btime`, `winc`, `binc`, `movestogo`; `movetime` is now optional. The browser wrapper's hung-worker timeout uses the same allocation.
 - The engine always returns its best completed legal move. If no iteration completes, it uses the static evaluation of every root move. Tests cover the allocator, a clock-only search, and the 1 ms case.
 
 Exact speed changes (same nodes, same best moves, same scores at fixed depth):
@@ -80,13 +80,13 @@ Tested and removed (no gain or weaker):
 
 ## Neural evaluation (NNUE, optional, off by default)
 
-`src/lib/hs/nnue.ts` and `nnue_weights.ts` hold an original NNUE-style evaluation:
+`src/lib/horizon/nnue.ts` and `nnue_weights.ts` hold an original NNUE-style evaluation:
 
 - 768 half-relative piece-square inputs per perspective (6 piece types x 2 colours x 64 squares, rank-flipped for the black perspective), one Int16 accumulator per perspective, one clipped-ReLU hidden layer (up to 128 units, clamp 2.0), shared integer output layer, antisymmetric score `out(stm) - out(enemy)`.
 - Quantized: int8 weights (QA=32, QB=128), int16 accumulators, integer inference only. Score in cp = round(out * 25 / 1024).
 - Incremental accumulators in `Board.acc`: updated on `placePiece`/`removePiece`, saved on `makeMove` (with a model generation tag), restored on `unmakeMove`; `refreshAcc()`/`checkAcc()` for rebuild and verification. A generation counter bumps on enable/model swap; `nnueEvaluate` and `makeMove` refresh a stale board automatically.
 - Versioned model: base64 weights + metadata (version, name, hidden size, FNV-1a checksum). `decodeNnueModel` validates everything and rejects corrupted models; the classical evaluation is the default and always the fallback. Enable with `setNnueEnabled(true)` or `searchPosition(fen, { ..., nnue: true })`.
-- Bundled model `hs-nnue-v2-distill-h128` (hidden 128, 98,432 int8 weights, 131,244 bytes base64, checksum 2548388364): trained on distillation data labelled by the fixed classical evaluator (109,353 rows from 1,280 games, seeds 1-4, unique game ids 0..1279; after dedupe 100,836 rows in 1,200 games; game-level split 90,607 train / 10,229 val from 120 held-out games). Best epoch 23 of 30: validation RMSE 56.98 cp integer (56.87 cp float), MAE 41.76 cp, bias -4.65 cp. The first bundled model (`hs-nnue-v1-distill-h128`) was trained on labels from the old, buggy evaluator: integer val RMSE 58.43 cp, MAE 42.45, bias -4.25 on its own 10,287-position split. H=96 on the v1 split: 58.97 cp. Self-play search labels (160 games, depth 7, 13,933 samples) reached only 222.5 cp (H=64) / 227.2 cp (H=128), so distillation wins at this data scale.
+- Bundled model `horizon-nnue-v2-distill-h128` (hidden 128, 98,432 int8 weights, 131,244 bytes base64, checksum 2548388364): trained on distillation data labelled by the fixed classical evaluator (109,353 rows from 1,280 games, seeds 1-4, unique game ids 0..1279; after dedupe 100,836 rows in 1,200 games; game-level split 90,607 train / 10,229 val from 120 held-out games). Best epoch 23 of 30: validation RMSE 56.98 cp integer (56.87 cp float), MAE 41.76 cp, bias -4.65 cp. The first bundled model (`horizon-nnue-v1-distill-h128`) was trained on labels from the old, buggy evaluator: integer val RMSE 58.43 cp, MAE 42.45, bias -4.25 on its own 10,287-position split. H=96 on the v1 split: 58.97 cp. Self-play search labels (160 games, depth 7, 13,933 samples) reached only 222.5 cp (H=64) / 227.2 cp (H=128), so distillation wins at this data scale.
 - Strength: the v2 model vs the fixed classical evaluation (48 games, 100 ms) scored 5/48 = 10.4% (±4.4%, 1-8-39). The v1 model scored 7/48 = 14.6% against the old classical evaluation. The NNUE path is slower too: this round's validation measured classical 479,533 nps vs NNUE 285,092 nps at fixed depth 9, and an earlier run about 390k vs 690k nps. It stays off by default.
 
 Why no new NNUE model this round: the 768 piece-square inputs cannot express the classical evaluation's mobility, king-safety and pawn-structure terms well enough. Label agreement with the teacher is about 57 cp RMSE, and in play the model loses heavily to the classical evaluation while running slower. A realistic improvement needs more expressive features (king-relative or king-bucket inputs), much more training data (high-depth search labels or far more distilled games), and faster inference (fused accumulator updates or WebAssembly). Shipping a model just because training loss improves is not useful; it must win a 48+ game A/B against classical first.
@@ -95,7 +95,7 @@ Training pipeline (Bun scripts):
 
 - `scripts/nnue-data.mjs` — reproducible data generation (`distill`: labels positions with the classical eval; `selfplay`: labels with engine search scores), seeded openings, game ids, JSONL `{game, ply, fen, cp}`. When several seed files are combined, pass `--start-game` (0, 320, 640, ...) so every game id is unique across files.
 - `scripts/nnue-train.mjs` — cleaning, exact-FEN dedupe, game-level split, Adam + cosine LR, weight projection to the int8 range, per-epoch train/val RMSE, checkpoints, metrics, optional export.
-- `scripts/nnue-export.mjs` — quantizes a checkpoint and writes `src/lib/hs/nnue_weights.ts`.
+- `scripts/nnue-export.mjs` — quantizes a checkpoint and writes `src/lib/horizon/nnue_weights.ts`.
 - `scripts/nnue-validate.mjs` — model validation, runtime-vs-reference inference, accumulator consistency, antisymmetry, fallback and speed checks (all pass).
 - `scripts/nnue-core.mjs` — shared features, reference float/integer inference, quantization and encoding.
 
@@ -115,25 +115,25 @@ Endgame knowledge is part of the classical evaluation: endgame piece-square tabl
 - Tapered classical evaluation: material, piece-square tables, passed/doubled/isolated/connected pawns, pawn threats, knight outposts, bishop pair, mobility, rook files and seventh rank, king shield, king-attack units, passed-pawn king proximity, tempo.
 - Search: iterative deepening alpha-beta, aspiration windows, principal variation search, MultiPV, a transposition table shared across moves (2^21 entries, about 27 MB), null-move pruning, reverse futility pruning, razoring, futility and late-move pruning, static exchange evaluation, late-move reductions, killer/history/countermove ordering, quiescence search with transposition table, check extension.
 - Time management: fixed time per move or clock time with increment and optional moves-to-go; always returns a completed legal best move.
-- Runs in a browser Web Worker (`src/lib/hs/worker.ts`; wrapper and types in `src/lib/engine.ts`).
+- Runs in a browser Web Worker (`src/lib/horizon/worker.ts`; wrapper and types in `src/lib/engine.ts`).
 
 ## Files
 
-- `src/lib/hs/board.ts` — bitboard board, move generation, hash, repetition and draw rules, NNUE accumulator hooks.
-- `src/lib/hs/tables.ts` — material and piece-square tables.
-- `src/lib/hs/eval.ts` — classical position scoring and NNUE/classical switch.
-- `src/lib/hs/nnue.ts` — NNUE features, model validation, accumulators, integer inference.
-- `src/lib/hs/nnue_weights.ts` — bundled quantized model (generated by the training pipeline).
-- `src/lib/hs/search.ts` — transposition table, static exchange evaluation and search.
-- `src/lib/hs/time.ts` — move-time allocation from a fixed limit or clock + increment.
-- `src/lib/hs/worker.ts` — browser Web Worker entry point.
-- `src/lib/hs/hs.test.ts` — engine tests (42, including the Web Worker message protocol, stale-accumulator refresh, rules edge cases, evaluation symmetry and time allocation).
+- `src/lib/horizon/board.ts` — bitboard board, move generation, hash, repetition and draw rules, NNUE accumulator hooks.
+- `src/lib/horizon/tables.ts` — material and piece-square tables.
+- `src/lib/horizon/eval.ts` — classical position scoring and NNUE/classical switch.
+- `src/lib/horizon/nnue.ts` — NNUE features, model validation, accumulators, integer inference.
+- `src/lib/horizon/nnue_weights.ts` — bundled quantized model (generated by the training pipeline).
+- `src/lib/horizon/search.ts` — transposition table, static exchange evaluation and search.
+- `src/lib/horizon/time.ts` — move-time allocation from a fixed limit or clock + increment.
+- `src/lib/horizon/worker.ts` — browser Web Worker entry point.
+- `src/lib/horizon/horizon.test.ts` — engine tests (42, including the Web Worker message protocol, stale-accumulator refresh, rules edge cases, evaluation symmetry and time allocation).
 - `src/lib/engine.ts` — worker wrapper and result/option types.
 - `scripts/benchmark-engine.mjs` — quick tactic and speed check.
 - `scripts/nnue-core.mjs`, `scripts/nnue-data.mjs`, `scripts/nnue-train.mjs`, `scripts/nnue-export.mjs`, `scripts/nnue-validate.mjs` — NNUE training pipeline.
 - `scripts/sf-arena.mjs` — match runner against Stockfish 19 (development only).
 - `scripts/ab-arena.mjs` — A/B match runner against a saved engine copy (development only).
-- `scripts/snapshot-baseline.sh` — saves the current engine into `.anchors/hs-baseline/` for an A/B match.
+- `scripts/snapshot-baseline.sh` — saves the current engine into `.anchors/horizon-baseline/` for an A/B match.
 - `REPORT.md` — latest measurement report (December 21, 2026): fresh A/B and Stockfish matches, depth, speed, and all check results.
 
 ## Run
@@ -159,7 +159,7 @@ searchPosition(fen, { wtime: 60000, btime: 60000, winc: 100, binc: 100, depth: 6
 
 ## Testing and benchmark methodology
 
-- Unit tests (`src/lib/hs/hs.test.ts`) are small, deterministic checks for rules, evaluation terms, search tactics, NNUE state and the worker protocol.
+- Unit tests (`src/lib/horizon/horizon.test.ts`) are small, deterministic checks for rules, evaluation terms, search tactics, NNUE state and the worker protocol.
 - Perft: the engine's legal move generator is checked against the standard reference counts: start position, Kiwipete, position 3 (ep/pins), position 4 and its mirror (promotions/castling), position 5, and position 6, up to depth 4, and depth 5 on the start position and position 3. `makeMove`/`unmakeMove` is checked for exact state restore at every leaf.
 - Independent move-generation check: 300 random games against chess.js (20,788 positions) compare the full legal move lists.
 - Benchmark: a fixed-depth search (node count and best move) or a fixed-time search (depth and nodes per second). Because this VM is shared and noisy, speed comparisons use paired interleaved runs that alternate which build goes first, and exact changes must keep node counts identical.
@@ -188,7 +188,7 @@ SF_ELO=2900 TIME_MS=250 GAMES=48 SHARD=0 SHARDS=2 \
   OUT=.anchors/sf-results/elo2900-s0.json bun scripts/sf-arena.mjs
 ```
 
-Knobs: `TIME_MS` (time per move, default 500), `HS_MS` (default `TIME_MS`), `HS_DEPTH` (default 12), `HS_MULTIPV` (default 1), `HS_FRESH=1` (empty table every move; default is the shared persistent table), `MAX_PLIES` (default 120), `SF_ELO`, `SF_UNLIMITED`, `SF_PATH`, `SF_THREADS`, `SF_HASH`, `GAMES`, `SHARD`, `SHARDS`, `OUT`.
+Knobs: `TIME_MS` (time per move, default 500), `HORIZON_MS` (default `TIME_MS`), `HORIZON_DEPTH` (default 12), `HORIZON_MULTIPV` (default 1), `HORIZON_FRESH=1` (empty table every move; default is the shared persistent table), `MAX_PLIES` (default 120), `SF_ELO`, `SF_UNLIMITED`, `SF_PATH`, `SF_THREADS`, `SF_HASH`, `GAMES`, `SHARD`, `SHARDS`, `OUT`.
 
 A/B match against a saved baseline copy:
 
@@ -205,8 +205,8 @@ NNUE training example:
 ```sh
 bun scripts/nnue-data.mjs --mode distill --games 320 --depth 4 --seed 1 --out .anchors/nnue-v2/distill-s0.jsonl
 bun scripts/nnue-train.mjs --data .anchors/nnue-v2/distill-s0.jsonl --hidden 128 --epochs 30 --batch 512 --lr 0.03 --seed 1 \
-  --out-dir .anchors/nnue-v2/run-h128 --name hs-nnue-v1-distill-h128
-bun scripts/nnue-export.mjs --run-dir .anchors/nnue-v2/run-h128 --out src/lib/hs/nnue_weights.ts
+  --out-dir .anchors/nnue-v2/run-h128 --name horizon-nnue-v1-distill-h128
+bun scripts/nnue-export.mjs --run-dir .anchors/nnue-v2/run-h128 --out src/lib/horizon/nnue_weights.ts
 bun scripts/nnue-validate.mjs
 ```
 
@@ -221,13 +221,21 @@ bun scripts/nnue-validate.mjs
 
 ## Name and identifiers
 
-The project is called HORIZON (normal text: Horizon). It was renamed from HS Engine. The repository is now `lamansami7/Horizon`. The following identifiers keep the old name on purpose, so imports, saved models, match logs and baselines do not break:
+The project is called HORIZON (normal text: Horizon). It was renamed from HS Engine, and the complete rename to HORIZON identifiers is done throughout the source, scripts and docs:
 
-- the source folder `src/lib/hs/`, the test file `src/lib/hs/hs.test.ts`, and the search class `HsSearch`;
-- NNUE model ids (`hs-nnue-v1-distill-h128`, `hs-nnue-v2-distill-h128`) and the `hs-nnue-*` default trainer model names;
-- development-only harness tags: environment knobs `HS_MS`, `HS_DEPTH`, `HS_MULTIPV`, `HS_FRESH`, log labels `HS_AVG`, `HS(w)`, `HS(b)`, the `"HS no move"` reason string, and the baseline folder `.anchors/hs-baseline`.
+- the source folder is `src/lib/horizon/` and the test file is `src/lib/horizon/horizon.test.ts`; the search class is `HorizonSearch` and its options type is `HorizonAnalyzeOptions`;
+- NNUE model ids use the `horizon-nnue-*` prefix (bundled model: `horizon-nnue-v2-distill-h128`). The weights, checksum and inference are unchanged by the rename — only the meta name string changed;
+- development harness tags use `HORIZON_*` environment knobs (`HORIZON_MS`, `HORIZON_DEPTH`, `HORIZON_MULTIPV`, `HORIZON_FRESH`), log labels `HORIZON_AVG`, `HORIZON(w)`, `HORIZON(b)`, the `"HORIZON no move"` reason string, and the baseline folder `.anchors/horizon-baseline`.
 
-Product-facing text, comments, error messages, test suite names, docs and the package name use Horizon. The dev harness tags above are the only old labels left in tool output.
+Backward compatibility, kept deliberately and marked `@deprecated` / legacy in the code:
+
+- `HsSearch` and `HsAnalyzeOptions` remain as deprecated aliases in `src/lib/horizon/search.ts` for existing importers;
+- `scripts/sf-arena.mjs` still accepts the legacy `HS_MS`, `HS_DEPTH`, `HS_MULTIPV` and `HS_FRESH` environment knobs when the `HORIZON_*` knob is unset;
+- NNUE models exported under the previous `hs-nnue-*` names still decode (the model name is metadata, not covered by the checksum); the loader and the export/training encoder report them under the canonical `horizon-nnue-*` prefix. A unit test covers this.
+
+Local (gitignored) artifacts: if you have pre-rename folders, move them once — this preserves all data: `mv .anchors/hs-baseline .anchors/horizon-baseline` and `mv .anchors/hs-v0 .anchors/horizon-v0`. Old match JSON files in `.anchors/` still use the old `hsMs`/`hsDepth`/`hsColor` keys; new runs write `horizonMs`/`horizonDepth`/`horizonColor`.
+
+Product-facing text, comments, error messages, test suite names, docs and the package name (`horizon`, private) use Horizon.
 
 ## Rules for engine work
 

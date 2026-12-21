@@ -3,9 +3,9 @@
 //   bun scripts/benchmark-engine.mjs
 //
 // This is a small regression check for the engine that runs in the browser
-// worker (src/lib/hs). It does not need a browser, a model or any other engine.
-import { START_FEN } from "../src/lib/hs/board.ts";
-import { searchPosition } from "../src/lib/hs/search.ts";
+// worker (src/lib/horizon). It does not need a browser, a model or any other engine.
+import { START_FEN } from "../src/lib/horizon/board.ts";
+import { searchPosition } from "../src/lib/horizon/search.ts";
 
 let failures = 0;
 function check(name, pass, detail) {

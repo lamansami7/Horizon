@@ -1,12 +1,13 @@
 // Quantize a float training checkpoint and export it as the bundled model.
 //
 // Usage: bun scripts/nnue-export.mjs --run-dir .anchors/nnue-v2/run2-h128 \
-//          --out src/lib/hs/nnue_weights.ts [--name hs-nnue-v1-distill-h128]
+//          --out src/lib/horizon/nnue_weights.ts [--name horizon-nnue-v1-distill-h128]
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   NNUE_INPUTS,
+  canonicalModelName,
   encodeModel,
   forwardInt,
   quantize,
@@ -19,11 +20,12 @@ function arg(name, def) {
   return def;
 }
 const runDir = String(arg("run-dir", ".anchors/nnue-v2/run2-h128"));
-const out = String(arg("out", "src/lib/hs/nnue_weights.ts"));
+const out = String(arg("out", "src/lib/horizon/nnue_weights.ts"));
 const config = JSON.parse(readFileSync(join(runDir, "config.json"), "utf8"));
 const meta = JSON.parse(readFileSync(join(runDir, "metrics.json"), "utf8"));
 const hidden = config.hidden;
-const name = String(arg("name", config.name || `hs-nnue-v1-h${hidden}`));
+// Canonicalize legacy pre-rename checkpoint names (hs-nnue-*) to horizon-nnue-*.
+const name = canonicalModelName(String(arg("name", config.name || `horizon-nnue-v1-h${hidden}`)));
 const raw = readFileSync(join(runDir, "checkpoint.bin"));
 const floats = new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4);
 const P1 = NNUE_INPUTS * hidden;

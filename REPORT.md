@@ -9,7 +9,7 @@ session; nothing is copied from earlier reports except where it is marked
   search-state bugs, add clock time management, and make exact search
   speedups"), branch `freebuff/05bf43e05a2bf3d2b46bc13d`.
 - **Previous Horizon (baseline):** commit `514c778` (`main`). For the A/B match
-  its engine files were loaded from `.anchors/hs-baseline`; those files were
+  its engine files were loaded from `.anchors/horizon-baseline`; those files were
   checked against `git show 514c778:...` and are identical.
 - **Opponent:** Stockfish 19, official Linux x86-64 binary, used only as an
   external testing opponent. It is not in the repository.
@@ -46,7 +46,7 @@ What the numbers say:
   evidence says they are safe, but they do not give a measurable strength jump
   in 96 games.
 - **Match settings to know:** the Stockfish matches use the `sf-arena.mjs`
-  default depth cap of 12 for Horizon (`HS_DEPTH=12`), so a move stops early if
+  default depth cap of 12 for Horizon (`HORIZON_DEPTH=12`), so a move stops early if
   depth 12 finishes before 250 ms. Also, each 48-game match has only 24
   distinct opening-colour pairs (repeated in the second shard). Both points
   make the standard errors slightly optimistic; see Limitations.
@@ -98,8 +98,8 @@ Files: `.anchors/sf-results/round4/ab-prev-s0.log`, `ab-prev-s1.log`,
 **Setup**
 
 - Script: `scripts/sf-arena.mjs`, `SF_ELO=2900`.
-- Time: 250 ms per move for both engines (`HS_MS` defaults to `TIME_MS`).
-- Depth cap: Horizon uses the script default `HS_DEPTH=12`, so a move stops
+- Time: 250 ms per move for both engines (`HORIZON_MS` defaults to `TIME_MS`).
+- Depth cap: Horizon uses the script default `HORIZON_DEPTH=12`, so a move stops
   early if depth 12 is completed before the time runs out. Stockfish has no
   depth cap.
 - Games: 48 (24 per shard, 2 shards), both colours, paired openings. As in the
@@ -146,7 +146,7 @@ Files: `.anchors/sf-results/round4/sf2900-s0.log`, `sf2900-s1.log`,
 
 - Script: `scripts/sf-arena.mjs`, `SF_UNLIMITED=1` (`UCI_LimitStrength =
   false`, no strength limit).
-- Time: 250 ms per move for both engines; Horizon depth cap 12 (`HS_DEPTH=12`
+- Time: 250 ms per move for both engines; Horizon depth cap 12 (`HORIZON_DEPTH=12`
   default), Stockfish no depth cap.
 - Games: 48 (24 per shard, 2 shards), both colours, paired openings (12
   openings, 4 games each; the second shard repeats the first shard's 24
@@ -198,7 +198,7 @@ hanging queen (`d2d5`). Both pass.
 | A/B vs previous Horizon (100 ms/move, no depth cap) | 11.62 (old: 11.48) | 92,924 (old: 90,530) | about 0.9M nodes/s |
 
 Depth and speed depend on the position mix and on the match settings. In the
-Stockfish matches Horizon has a depth-12 cap (`HS_DEPTH=12`) and can stop
+Stockfish matches Horizon has a depth-12 cap (`HORIZON_DEPTH=12`) and can stop
 before its 250 ms are used; the time budget also keeps a margin of up to 30 ms
 (3% here) below the deadline. The "implied rate" divides average nodes per
 move by the time per move, so it is a rough indicator, not a measured
@@ -249,7 +249,7 @@ Commit `0480f6a` contains:
   mask constant was corrected (its old value was numerically identical, so no
   score changed); shared PV buffers are reset per search and recorded at every
   node (fixes illegal PV tails).
-- Time management: new `src/lib/hs/time.ts` with clock + increment +
+- Time management: new `src/lib/horizon/time.ts` with clock + increment +
   moves-to-go allocation; `movetime` is optional and takes priority.
 - Exact speedups: known check status is passed to children and quiescence,
   integer shift in king danger, shared search scratch buffers, cached NNUE
@@ -269,7 +269,7 @@ Commit `0480f6a` contains:
   between runs. Benchmark and match speeds are not directly comparable because
   the positions, time controls, and engine settings differ.
 - The Stockfish matches use the `sf-arena.mjs` default depth cap of 12 for
-  Horizon (`HS_DEPTH=12`). Horizon's average depth is 11.1-11.3, so the cap is
+  Horizon (`HORIZON_DEPTH=12`). Horizon's average depth is 11.1-11.3, so the cap is
   close and some moves stop before their full 250 ms are used. The A/B has no
   depth cap (`DEPTH=64`). Horizon's score could therefore differ slightly in a
   match without the cap; the cap was kept at the script default for consistency
@@ -287,11 +287,11 @@ Commit `0480f6a` contains:
 ## 9. How to reproduce
 
 Run from the repository root. The match scripts are development tools; the
-baseline copy in `.anchors/hs-baseline` and the Stockfish binary in
+baseline copy in `.anchors/horizon-baseline` and the Stockfish binary in
 `.anchors/stockfish` are not committed (see README for how to set them up).
 
 ```sh
-# A/B: new vs previous (put the previous engine files in .anchors/hs-baseline)
+# A/B: new vs previous (put the previous engine files in .anchors/horizon-baseline)
 TIME_MS=100 GAMES=48 SHARD=0 SHARDS=2 OUT=.anchors/sf-results/round4/ab-prev-s0.json bun scripts/ab-arena.mjs
 TIME_MS=100 GAMES=48 SHARD=1 SHARDS=2 OUT=.anchors/sf-results/round4/ab-prev-s1.json bun scripts/ab-arena.mjs
 
