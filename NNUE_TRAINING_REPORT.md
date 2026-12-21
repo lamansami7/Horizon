@@ -101,7 +101,7 @@ RMSE / MAE in cp; quiet = `|cp| < 150`). Produced by `scripts/nnue-eval.mjs`
 | Evaluator | Overall RMSE / MAE | Sign | `<100` band | `100-400` band | `>=400` band | Quiet `<150` |
 | --- | --- | --- | --- | --- | --- | --- |
 | Classical HCE | 215.1 / 156.8 | 86.5% | 112.7 / 71.3 | 185.6 / 144.2 | 304.8 / 259.8 | 117.2 / 76.1 |
-| Old bundled `hs-nnue-v3-distill-h128` | 222.0 / 163.8 | 84.2% | 120.6 / 79.5 | 192.8 / 151.4 | 312.3 / 265.2 | 125.1 / 84.2 |
+| Old bundled `horizon-nnue-v3-distill-h128` | 222.0 / 163.8 | 84.2% | 120.6 / 79.5 | 192.8 / 151.4 | 312.3 / 265.2 | 125.1 / 84.2 |
 | Depth-8 search labels, b6-h32 | 218.4 / 163.4 | 82.8% | 125.1 / 90.4 | 190.2 / 149.4 | 304.1 / 254.2 | 128.9 / 93.3 |
 | Depth-8 search labels, b6-h48 | 223.7 / 167.3 | 82.4% | 119.0 / 86.8 | 191.5 / 151.6 | 317.3 / 267.8 | 122.7 / 89.6 |
 | Static, b6-h32 (pure) | 205.8 / 153.9 | 84.7% | 116.7 / 82.6 | 178.9 / 140.7 | 287.3 / 242.2 | 120.8 / 86.1 |
@@ -166,7 +166,7 @@ the match results in `NNUE_MATCH_RESULTS.md`.
 
 ## 5. Conclusions and rejected directions
 
-Bundled model: `hs-nnue-v4-static-b6-h32` (version 2, 6 king buckets, hidden
+Bundled model: `horizon-nnue-v4-static-b6-h32` (version 2, 6 king buckets, hidden
 32, Stockfish 19 static labels, 390,870 kept samples, 352,144 train, best
 epoch 10, trainer int val RMSE 180.92 on a 20,000-sample validation subset,
 export re-measured val RMSE 178.91 on the full run validation split, disjoint
@@ -216,7 +216,7 @@ Bundled export command (adds the validated `blend: 0.5` metadata):
 
 ```
 bun scripts/nnue-export.mjs --run-dir .anchors/nnue2/run-static-b6-h32 \
-  --out src/lib/hs/nnue_weights.ts --name hs-nnue-v4-static-b6-h32 --blend 0.5
+  --out src/lib/horizon/nnue_weights.ts --name horizon-nnue-v4-static-b6-h32 --blend 0.5
 ```
 
 ```
@@ -233,7 +233,7 @@ bun scripts/nnue-train.mjs --data .anchors/nnue2/data/static-s0.jsonl,.anchors/n
   --teacher "Stockfish 19 static evaluation (eval command)" --out-dir .anchors/nnue2/run-static-b6-h32
 # Export
 bun scripts/nnue-export.mjs --run-dir .anchors/nnue2/run-static-b6-h32 \
-  --out src/lib/hs/nnue_weights.ts --name hs-nnue-v4-static-b6-h32
+  --out src/lib/horizon/nnue_weights.ts --name horizon-nnue-v4-static-b6-h32
 # Accuracy on disjoint holdout (drops training FENs)
 TRAIN=.anchors/nnue2/data/static-s0.jsonl,.anchors/nnue2/data/static-s1.jsonl,.anchors/nnue2/data/distill-sf-s0.jsonl,.anchors/nnue2/data/distill-sf-s1.jsonl,.anchors/nnue2/data/sf-s0.jsonl,.anchors/nnue2/data/sf-s1.jsonl,.anchors/nnue2/data/sf2-s0.jsonl,.anchors/nnue2/data/sf2-s1.jsonl
 bun scripts/nnue-eval.mjs --val .anchors/nnue2/data/holdout-static.jsonl --train "$TRAIN" \

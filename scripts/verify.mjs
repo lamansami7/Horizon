@@ -10,10 +10,10 @@
 // Part 2 does the same kind of random playout with NNUE enabled and checks
 // that the incremental NNUE accumulators always equal a full refresh.
 import { Chess } from "chess.js";
-import { Board, START_FEN, moveToUci } from "../src/lib/hs/board.ts";
-import { evaluate, evaluateClassical } from "../src/lib/hs/eval.ts";
-import { installNnueModel, nnueActive, setNnueEnabled } from "../src/lib/hs/nnue.ts";
-import { NNUE_MODEL_B64, NNUE_MODEL_META } from "../src/lib/hs/nnue_weights.ts";
+import { Board, START_FEN, moveToUci } from "../src/lib/horizon/board.ts";
+import { evaluate, evaluateClassical } from "../src/lib/horizon/eval.ts";
+import { installNnueModel, nnueActive, setNnueEnabled } from "../src/lib/horizon/nnue.ts";
+import { NNUE_MODEL_B64, NNUE_MODEL_META } from "../src/lib/horizon/nnue_weights.ts";
 
 const GAMES = Number(process.env.GAMES ?? 300);
 const MAX_PLIES = Number(process.env.MAX_PLIES ?? 70);

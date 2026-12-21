@@ -105,7 +105,7 @@ evaluate(board):
 
 ## 5. Model format and metadata
 
-`src/lib/hs/nnue_weights.ts` exports `NNUE_MODEL_META` and `NNUE_MODEL_B64`.
+`src/lib/horizon/nnue_weights.ts` exports `NNUE_MODEL_META` and `NNUE_MODEL_B64`.
 
 - Weights: `buckets * 768 * hidden` int8 first-layer weights followed by
   `hidden` int8 output weights, base64 encoded.
@@ -142,7 +142,7 @@ Training details:
 - Forward pass matches the runtime integer/float inference in `nnue-core.mjs`
   (`forwardFloatFeatures`, `forwardIntFeatures`); `nnue-validate.mjs` checks
   that runtime and trainer agree on sample positions. The feature geometry and
-  inference math exist in both TypeScript (`src/lib/hs/nnue.ts`) and
+  inference math exist in both TypeScript (`src/lib/horizon/nnue.ts`) and
   `scripts/nnue-core.mjs`; the validator cross-checks them, but a feature or
   bucket change must be made in both files.
 - Evaluation methodology: the holdout had exact-FEN overlap with training
@@ -160,8 +160,8 @@ Training details:
 
 ## 7. Model management
 
-- `src/lib/hs/nnue_weights.ts` holds the single bundled model
-  `hs-nnue-v4-static-b6-h32`: version 2, 6 king buckets, hidden 32, 147,488
+- `src/lib/horizon/nnue_weights.ts` holds the single bundled model
+  `horizon-nnue-v4-static-b6-h32`: version 2, 6 king buckets, hidden 32, 147,488
   int8 weights, 196,652 base64 chars, checksum 3539831071, teacher
   "Stockfish 19 static evaluation (eval command)", trainedSamples 352144,
   `blend: 0.5`. `installNnueModel` can swap models at runtime (tests and
@@ -185,7 +185,7 @@ Training details:
 
 Everything is plain TypeScript without new dependencies. Arrays are typed
 (`Int8Array`, `Int16Array`, `Int32Array`), base64 decoding uses `atob`/`btoa`
-(the model bundle is a string), and no Node APIs are used in `src/lib/hs/`.
+(the model bundle is a string), and no Node APIs are used in `src/lib/horizon/`.
 The training and match scripts are development tools only and are not part of
 the browser bundle.
 

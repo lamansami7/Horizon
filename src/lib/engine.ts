@@ -4,7 +4,7 @@
 // Move choice happens in the caller on top of these candidates. The engine
 // itself plays for maximum strength only and has no human-like move layer.
 
-import { allocateMoveTime } from "./hs/time";
+import { allocateMoveTime } from "./horizon/time";
 
 export type Candidate = {
   /** UCI move, e.g. "e2e4" or "e7e8q". */
@@ -112,7 +112,7 @@ export class Engine {
   private spawn(): void {
     if (this.closed) return;
     this.lastError = "";
-    const worker = new Worker(new URL("./hs/worker.ts", import.meta.url), { type: "module" });
+    const worker = new Worker(new URL("./horizon/worker.ts", import.meta.url), { type: "module" });
     this.worker = worker;
     this.readyPromise = new Promise<void>((resolve, reject) => {
       this.resolveReady = resolve;

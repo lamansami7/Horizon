@@ -1,7 +1,7 @@
 // Dev-only perft check for Horizon. Compares legal move-tree counts to known
 // reference values. Also checks that makeMove/unmake restores FEN, hash and
 // piece placement after every move.
-import { Board } from "../src/lib/hs/board.ts";
+import { Board } from "../src/lib/horizon/board.ts";
 
 const CASES = [
   {

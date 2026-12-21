@@ -10,20 +10,23 @@
 //      -> H clipped-ReLU units -> antisymmetric output (stm minus opponent)
 //   5. per-epoch validation RMSE, progress log, checkpoint saving, best-model copy
 //   6. quantize the best model to int8 weights, validate the integer model,
-//      write metrics.json and optionally export src/lib/hs/nnue_weights.ts
+//      write metrics.json and optionally export src/lib/horizon/nnue_weights.ts
 //
 // Model versions: buckets 1 = version 1, 6 = version 2, 16 or 64 = version 3.
 //
 // Usage:
 //   bun scripts/nnue-train.mjs --data .anchors/nnue2/data/all.jsonl \
 //     --hidden 48 --buckets 6 --epochs 24 --batch 512 --lr 0.02 --seed 1 --mirror 1 \
-//     --out-dir .anchors/nnue2/run-b6-h48 --name hs-nnue-v4-... \
-//     --export src/lib/hs/nnue_weights.ts
+//     --out-dir .anchors/nnue2/run-b6-h48 --name horizon-nnue-v4-... \
+//     --export src/lib/horizon/nnue_weights.ts
 
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   NNUE_INPUTS,
+  NNUE_QA,
+  NNUE_QB,
+  canonicalModelName,
   clampAct,
   encodeModel,
   featuresFromFen,
@@ -58,7 +61,8 @@ const seed = Number(arg("seed", 1));
 const valFrac = Number(arg("val-frac", 0.1));
 const scoreCap = Number(arg("score-cap", 1500));
 const maxSamples = Number(arg("max-samples", 0));
-const name = String(arg("name", "hs-nnue"));
+// Canonicalize legacy pre-rename names (hs-nnue-*) to horizon-nnue-*.
+const name = canonicalModelName(String(arg("name", "horizon-nnue")));
 const outDir = String(arg("out-dir", ".anchors/nnue2/run"));
 const exportPath = String(arg("export", ""));
 const useMirror = Number(arg("mirror", 1)) !== 0;
@@ -527,10 +531,10 @@ for (let epoch = 1; epoch <= epochs; epoch++) {
       for (let j = 0; j < hidden; j++) {
         const as = aStm[j];
         const ao = aOpp[j];
-        const hs = as <= 0 ? 0 : as >= 2 ? 2 : as;
-        const ho = ao <= 0 ? 0 : ao >= 2 ? 2 : ao;
+        const actStm = as <= 0 ? 0 : as >= 2 ? 2 : as;
+        const actOpp = ao <= 0 ? 0 : ao >= 2 ? 2 : ao;
         const wj = w2[j];
-        g2[j] += err * (hs - ho);
+        g2[j] += err * (actStm - actOpp);
         if (as > 0 && as < 2) {
           const d = err * wj;
           for (let k = 0; k < cnt; k++) g1[fStm[base + k] * hidden + j] += d;

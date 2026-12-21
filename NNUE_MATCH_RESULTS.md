@@ -24,9 +24,9 @@ points.
   length 140 plies; games that are not finished by then are scored as draws
   ("move cap").
 - Candidate model names:
-  - **old bundled**: `hs-nnue-v3-distill-h128` (version 1, hidden 128,
+  - **old bundled**: `horizon-nnue-v3-distill-h128` (version 1, hidden 128,
     1 bucket, HCE-distilled labels), the model in `f81ed3a`.
-  - **static b6-h32 (pure)**: `hs-nnue-v4-static-b6-h32`, version 2, 6 king
+  - **static b6-h32 (pure)**: `horizon-nnue-v4-static-b6-h32`, version 2, 6 king
     buckets, hidden 32, Stockfish 19 static labels. This is now the bundled
     model, with metadata default `blend: 0.5`.
   - **new blend 0.5**: the same model evaluated as
@@ -73,7 +73,7 @@ Match logs and JSON: `.anchors/nnue2/logs/match-*.log` and
    costs more than the evaluation gain. Classical stays the default.
 4. **The new NNUE configuration is a clear improvement over the old bundled
    NNUE.** New blend 0.5 vs old bundled at 100 ms: 71.9% ±6.5% (22-25-1).
-   The bundled model is now `hs-nnue-v4-static-b6-h32` and its metadata
+   The bundled model is now `horizon-nnue-v4-static-b6-h32` and its metadata
    default blend is 0.5, so enabling NNUE gives this configuration. Pure
    neural evaluation is still available with `setNnueBlend(1)`.
 5. **Residual models did not help.** They improved static RMSE and quiet-band

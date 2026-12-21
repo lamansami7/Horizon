@@ -17,8 +17,8 @@
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { Board, moveToUci } from "../src/lib/hs/board.ts";
-import { evaluate, evaluateClassical } from "../src/lib/hs/eval.ts";
+import { Board, moveToUci } from "../src/lib/horizon/board.ts";
+import { evaluate, evaluateClassical } from "../src/lib/horizon/eval.ts";
 import {
   decodeNnueModel,
   getNnueModel,
@@ -29,9 +29,9 @@ import {
   nnueStatus,
   setNnueBlend,
   setNnueEnabled,
-} from "../src/lib/hs/nnue.ts";
-import { NNUE_MODEL_B64, NNUE_MODEL_META } from "../src/lib/hs/nnue_weights.ts";
-import { searchPosition } from "../src/lib/hs/search.ts";
+} from "../src/lib/horizon/nnue.ts";
+import { NNUE_MODEL_B64, NNUE_MODEL_META } from "../src/lib/horizon/nnue_weights.ts";
+import { searchPosition } from "../src/lib/horizon/search.ts";
 import {
   NNUE_INPUTS,
   encodeModel,

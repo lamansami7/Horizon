@@ -5,9 +5,9 @@
 // Args: --classical | --model <path.ts> (default: bundled model)
 // Reads one JSON request per line on stdin and writes one JSON reply per line.
 import { createInterface } from "node:readline";
-import { searchPosition } from "../src/lib/hs/search.ts";
-import { getNnueBlend, installNnueModel, setNnueBlend, setNnueEnabled } from "../src/lib/hs/nnue.ts";
-import { NNUE_MODEL_B64, NNUE_MODEL_META } from "../src/lib/hs/nnue_weights.ts";
+import { searchPosition } from "../src/lib/horizon/search.ts";
+import { getNnueBlend, installNnueModel, setNnueBlend, setNnueEnabled } from "../src/lib/horizon/nnue.ts";
+import { NNUE_MODEL_B64, NNUE_MODEL_META } from "../src/lib/horizon/nnue_weights.ts";
 
 function arg(name, def) {
   const i = process.argv.indexOf("--" + name);

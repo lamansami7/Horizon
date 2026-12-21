@@ -8,7 +8,7 @@
 // Usage:
 //   bun scripts/nnue-eval.mjs --val .anchors/nnue2/data/holdout-static.jsonl \
 //     --train .anchors/nnue2/data/static-s0.jsonl,.anchors/nnue2/data/static-s1.jsonl \
-//     --specs "classical=classical,old-bundled=src/lib/hs/nnue_weights_old.ts,static-b6-h32=.anchors/nnue2/model-static-b6-h32.ts:0.5" \
+//     --specs "classical=classical,old-bundled=src/lib/horizon/nnue_weights_old.ts,static-b6-h32=.anchors/nnue2/model-static-b6-h32.ts:0.5" \
 //     [--write-clean clean.jsonl] [--out result.json]
 //
 // A spec is name=classical or name=model-path[:blend]. For absolute models the
@@ -16,9 +16,9 @@
 // classical + residualScale * blend * raw. blend defaults to 1 (except that a
 // model's metadata blend is NOT applied here; pass it explicitly).
 import { readFileSync, writeFileSync } from "node:fs";
-import { Board } from "../src/lib/hs/board.ts";
-import { evaluateClassicalFresh } from "../src/lib/hs/eval.ts";
-import { installNnueModel, nnueEvaluate, setNnueBlend, setNnueEnabled } from "../src/lib/hs/nnue.ts";
+import { Board } from "../src/lib/horizon/board.ts";
+import { evaluateClassicalFresh } from "../src/lib/horizon/eval.ts";
+import { installNnueModel, nnueEvaluate, setNnueBlend, setNnueEnabled } from "../src/lib/horizon/nnue.ts";
 
 function arg(name, def) {
   const i = process.argv.indexOf("--" + name);

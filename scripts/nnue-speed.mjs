@@ -9,10 +9,10 @@
 // NNUE (blend 1) so node counts are comparable between runs. Outputs total
 // time, nodes and NPS per spec plus an optional make/unmake microbenchmark.
 import { writeFileSync } from "node:fs";
-import { searchPosition } from "../src/lib/hs/search.ts";
-import { installNnueModel, setNnueBlend, setNnueEnabled } from "../src/lib/hs/nnue.ts";
-import { evaluate } from "../src/lib/hs/eval.ts";
-import { Board } from "../src/lib/hs/board.ts";
+import { searchPosition } from "../src/lib/horizon/search.ts";
+import { installNnueModel, setNnueBlend, setNnueEnabled } from "../src/lib/horizon/nnue.ts";
+import { evaluate } from "../src/lib/horizon/eval.ts";
+import { Board } from "../src/lib/horizon/board.ts";
 
 function arg(name, def) {
   const i = process.argv.indexOf("--" + name);

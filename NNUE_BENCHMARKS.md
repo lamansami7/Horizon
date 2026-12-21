@@ -13,9 +13,9 @@ code from commit `f81ed3a` (extracted to the ignored folder
 `.anchors/nnue2/oldrt/`); "new runtime" is the current code. Both runtimes use
 the same search parameters. Models:
 
-- old bundled: `hs-nnue-v3-distill-h128`, version 1, hidden 128, 1 bucket
+- old bundled: `horizon-nnue-v3-distill-h128`, version 1, hidden 128, 1 bucket
   (98,432 int8 weights, 131,244 base64 bytes).
-- new bundled: `hs-nnue-v4-static-b6-h32`, version 2, hidden 32, 6 buckets
+- new bundled: `horizon-nnue-v4-static-b6-h32`, version 2, hidden 32, 6 buckets
   (147,488 int8 weights, 196,652 base64 bytes).
 
 Canonical run with the committed `scripts/nnue-speed.mjs` (same command:

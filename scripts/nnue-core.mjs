@@ -39,7 +39,7 @@ export function featureIndex(perspective, piece, sq, bucket = 0) {
 
 /**
  * Own-king bucket for a king square from `perspective`'s point of view.
- * Mirrors nnueKingBucket in src/lib/hs/nnue.ts:
+ * Mirrors nnueKingBucket in src/lib/horizon/nnue.ts:
  *   6  buckets: 2 rank groups (ranks 0-1, 2-7) x 3 mirrored-file groups (a/h+b/g, c/f, d/e)
  *   16 buckets: 4 rank groups (ranks 0-1, 2-3, 4-5, 6-7) x 4 mirrored-file groups (a/h, b/g, c/f, d/e)
  *   64 buckets: exact king square from the perspective's side
@@ -181,7 +181,7 @@ export function forwardFloatFeatures(fStm, fOpp, base, cnt, w1f, w2f, h) {
   return outStm - outOpp;
 }
 
-/** Integer forward pass over packed features; mirrors src/lib/hs/nnue.ts (centipawns). */
+/** Integer forward pass over packed features; mirrors src/lib/horizon/nnue.ts (centipawns). */
 export function forwardIntFeatures(fStm, fOpp, base, cnt, w1q, w2q, h) {
   let outStm = 0;
   let outOpp = 0;
@@ -256,7 +256,7 @@ export function quantize(w1f, w2f, h) {
   return { w1q, w2q, clipped1, clipped2, maxAbs1, maxAbs2 };
 }
 
-/** FNV-1a 32-bit checksum (matches nnueChecksum in src/lib/hs/nnue.ts). */
+/** FNV-1a 32-bit checksum (matches nnueChecksum in src/lib/horizon/nnue.ts). */
 export function checksum(bytes) {
   let h = 0x811c9dc5;
   for (let i = 0; i < bytes.length; i++) {
@@ -281,6 +281,17 @@ export function base64Encode(bytes) {
   return out;
 }
 
+/**
+ * Canonical model name, mirroring canonicalNnueName in src/lib/horizon/nnue.ts:
+ * legacy `hs-nnue-*` names from pre-rename checkpoints are written under the
+ * new `horizon-nnue-*` prefix. The name is metadata only; weights and the
+ * checksum are unchanged.
+ */
+export function canonicalModelName(name) {
+  if (!name) return "horizon-nnue";
+  return name.startsWith("hs-nnue") ? "horizon-nnue" + name.slice("hs-nnue".length) : name;
+}
+
 /** Encode quantized int8 weights into the bundled model format. */
 export function encodeModel({ w1q, w2q, hidden, name, buckets = 1, extraMeta = {} }) {
   if (!isValidBuckets(buckets)) {
@@ -294,7 +305,7 @@ export function encodeModel({ w1q, w2q, hidden, name, buckets = 1, extraMeta = {
   const version = modelVersionFor(buckets);
   const meta = {
     version,
-    name,
+    name: canonicalModelName(name),
     hidden,
     ...(buckets > 1 ? { buckets } : {}),
     checksum: sum,
@@ -303,7 +314,7 @@ export function encodeModel({ w1q, w2q, hidden, name, buckets = 1, extraMeta = {
   return { meta, b64: base64Encode(bytes) };
 }
 
-/** Source text of src/lib/hs/nnue_weights.ts for an encoded model. */
+/** Source text of src/lib/horizon/nnue_weights.ts for an encoded model. */
 export function renderWeightsModule({ meta, b64 }, note) {
   const { version, name, hidden, buckets, checksum, ...extra } = meta;
   const metaObj = { version, name, hidden, ...(buckets !== undefined ? { buckets } : {}), checksum, ...extra };

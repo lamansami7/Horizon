@@ -1,12 +1,13 @@
 // Quantize a float training checkpoint and export it as the bundled model.
 //
 // Usage: bun scripts/nnue-export.mjs --run-dir .anchors/nnue2/run-b6-h48 \
-//          --out src/lib/hs/nnue_weights.ts [--name hs-nnue-v4-...]
+//          --out src/lib/horizon/nnue_weights.ts [--name horizon-nnue-v4-...]
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   NNUE_INPUTS,
+  canonicalModelName,
   encodeModel,
   forwardInt,
   isValidBuckets,
@@ -21,13 +22,14 @@ function arg(name, def) {
   return def;
 }
 const runDir = String(arg("run-dir", ".anchors/nnue2/run"));
-const out = String(arg("out", "src/lib/hs/nnue_weights.ts"));
+const out = String(arg("out", "src/lib/horizon/nnue_weights.ts"));
 const config = JSON.parse(readFileSync(join(runDir, "config.json"), "utf8"));
 const meta = JSON.parse(readFileSync(join(runDir, "metrics.json"), "utf8"));
 const hidden = config.hidden;
 const buckets = config.buckets ?? 1;
 if (!isValidBuckets(buckets)) throw new Error(`invalid bucket count ${buckets}`);
-const name = String(arg("name", config.name || `hs-nnue-h${hidden}`));
+// Canonicalize legacy pre-rename checkpoint names (hs-nnue-*) to horizon-nnue-*.
+const name = canonicalModelName(String(arg("name", config.name || `horizon-nnue-h${hidden}`)));
 const raw = readFileSync(join(runDir, "checkpoint.bin"));
 const floats = new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4);
 const P1 = NNUE_INPUTS * buckets * hidden;

@@ -16,7 +16,7 @@
 import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { Board, moveToUci } from "../src/lib/hs/board.ts";
+import { Board, moveToUci } from "../src/lib/horizon/board.ts";
 import { makeRng } from "./nnue-core.mjs";
 
 function arg(name, def) {

@@ -5,7 +5,7 @@ improvement pass. The work is committed on branch `freebuff/05bf43e05a2bf3d2b46b
 on top of commit `c97ac31`, not merged into `main`.
 
 - **Baseline (round-start engine):** commit `c97ac31`. Snapshot for diffing and
-  A/B matches: `.anchors/round4/start/` and `.anchors/hs-baseline` (verified
+  A/B matches: `.anchors/round4/start/` and `.anchors/horizon-baseline` (verified
   identical to the committed engine files).
 - **Opponent:** Stockfish 19, official Linux x86-64 binary, used only as an
   external testing opponent in `.anchors/stockfish/`. It is not in the
@@ -71,10 +71,10 @@ What changed:
   statistics, extra model metadata. New development helpers: Stockfish label
   and data scripts, two-process match server and runner (`nnue-sf-label.mjs`,
   `nnue-sf-data.mjs`, `nnue-engine-server.mjs`, `nnue-match.mjs`).
-- **Bundled model:** `hs-nnue-v4-static-b6-h32` (version 2, 6 king buckets,
+- **Bundled model:** `horizon-nnue-v4-static-b6-h32` (version 2, 6 king buckets,
   hidden 32, 147,488 int8 weights, 196,652 base64 chars, checksum 3539831071,
   Stockfish 19 static labels, 352,144 training samples, metadata default
-  `blend: 0.5`). It replaces `hs-nnue-v3-distill-h128`.
+  `blend: 0.5`). It replaces `horizon-nnue-v3-distill-h128`.
 - **Result:** the new configuration beats the old bundled NNUE clearly
   (71.9%) and beats classical at equal depth (57.3%) because it is more
   accurate against the strong external evaluation. It still loses to
@@ -154,7 +154,7 @@ What the numbers say:
 
 ## 3. Changes kept
 
-**Engine (`src/lib/hs/`):**
+**Engine (`src/lib/horizon/`):**
 
 - `board.ts`
   - New `makeRng`: counter plus murmur3-style non-linear mixer. Keys for the
@@ -189,7 +189,7 @@ What the numbers say:
     encapsulates the bucket-change rule; `board.ts` no longer reads model
     bucket fields directly.
 - `nnue_weights.ts`
-  - New bundled model `hs-nnue-v3-distill-h128` (version 1, hidden 128,
+  - New bundled model `horizon-nnue-v3-distill-h128` (version 1, hidden 128,
     checksum 402487196, 98,432 int8 weights, 131,244 base64 bytes). Generated
     by `scripts/nnue-export.mjs` from `.anchors/nnue-v3/run-b1-h128`.
 
@@ -214,7 +214,7 @@ What the numbers say:
 
 **Tests and verification:**
 
-- `hs.test.ts`: NNUE tests updated for version/buckets; new tests:
+- `horizon.test.ts`: NNUE tests updated for version/buckets; new tests:
   "keeps king-bucket accumulators exact when a king crosses a bucket
   boundary" (synthetic 6-bucket, hidden-8 model, king walk, castling,
   loadFen, setPosition, random playouts, unmake, wrong bucket count
@@ -263,8 +263,8 @@ selection.
 
 | Model | Holdout RMSE | Holdout MAE | Bias |
 | ----- | ------------ | ----------- | ---- |
-| `hs-nnue-v3-distill-h128` (new bundled) | **54.35** | **38.48** | -4.25 |
-| `hs-nnue-v2-distill-h128` (previous bundled) | 54.99 | 39.79 | -4.30 |
+| `horizon-nnue-v3-distill-h128` (new bundled) | **54.35** | **38.48** | -4.25 |
+| `horizon-nnue-v2-distill-h128` (previous bundled) | 54.99 | 39.79 | -4.30 |
 | King buckets, hidden 128 | 104.22 | 63.13 | -0.98 |
 | King buckets, hidden 32 | 101.88 | 67.05 | -2.99 |
 
@@ -340,7 +340,7 @@ Setup: `scripts/ab-arena.mjs`, 100 ms/move budget (the search checks its
 deadline every 512 nodes, so actual move times stay within a few ms of the
 budget), no depth cap (64), max 160 plies,
 both colours, 12 fixed openings (4 games per opening), 96 games (48 per
-shard), baseline `.anchors/hs-baseline` = `c97ac31`, shared TT, repetition
+shard), baseline `.anchors/horizon-baseline` = `c97ac31`, shared TT, repetition
 seeded from the game. The second shard repeats the first shard's 24
 opening-colour pairs (48 distinct pairs total over 96 games).
 
@@ -398,8 +398,8 @@ NNUE: 26.5/48 = 55.2% ±7.2%. Files:
 | Evaluator | vs classical (same engine) | vs previous NNUE model | Holdout RMSE vs classical labels |
 | --------- | -------------------------- | ---------------------- | -------------------------------- |
 | Classical (default) | — | — | 0 (labels) |
-| NNUE `hs-nnue-v3-distill-h128` (bundled) | 27.1% ±6.4% (48 games) | 55.2% ±7.2% (48 games) | 54.35 cp |
-| NNUE `hs-nnue-v2-distill-h128` (previous) | 10.4% (previous round, 48 games) | — | 54.99 cp |
+| NNUE `horizon-nnue-v3-distill-h128` (bundled) | 27.1% ±6.4% (48 games) | 55.2% ±7.2% (48 games) | 54.35 cp |
+| NNUE `horizon-nnue-v2-distill-h128` (previous) | 10.4% (previous round, 48 games) | — | 54.99 cp |
 | NNUE king buckets, hidden 128 | not played (eval much worse) | not played | 104.22 cp |
 | NNUE king buckets, hidden 32 | not played (eval much worse) | not played | 101.88 cp |
 
@@ -471,7 +471,7 @@ differences over 300 validation FENs.
   consistent with the independent holdout RMSE gain.
 - **Match structure:** each 48-game match contains 24 distinct
   opening-colour pairs, repeated in the second shard; standard errors are
-  slightly optimistic. Stockfish matches use the `HS_DEPTH=12` default cap
+  slightly optimistic. Stockfish matches use the `HORIZON_DEPTH=12` default cap
   and 250 ms/move; the A/B has no depth cap.
 - **VM noise:** nodes per second varies by 5-25% with other load. The final
   benchmark ran on a quiet machine and is not directly comparable with
@@ -528,8 +528,8 @@ TIME_MS=100 GAMES=48 SHARD=0 SHARDS=2 MODE=nc OUT=.anchors/sf-results/final/nnue
 # NNUE training (all four data files):
 bun scripts/nnue-data.mjs --mode distill --games 320 --depth 4 --seed 1 --start-game 0 --out .anchors/nnue-v3/distill-s0.jsonl
 # ... seeds 2-4 with --start-game 320/640/960 and distill-s1/s2/s3.jsonl
-bun scripts/nnue-train.mjs --data .anchors/nnue-v3/distill-s0.jsonl,.anchors/nnue-v3/distill-s1.jsonl,.anchors/nnue-v3/distill-s2.jsonl,.anchors/nnue-v3/distill-s3.jsonl --hidden 128 --buckets 1 --epochs 24 --batch 512 --lr 0.03 --seed 1 --out-dir .anchors/nnue-v3/run-b1-h128 --name hs-nnue-v3-distill-h128
-bun scripts/nnue-export.mjs --run-dir .anchors/nnue-v3/run-b1-h128 --out src/lib/hs/nnue_weights.ts --name hs-nnue-v3-distill-h128
+bun scripts/nnue-train.mjs --data .anchors/nnue-v3/distill-s0.jsonl,.anchors/nnue-v3/distill-s1.jsonl,.anchors/nnue-v3/distill-s2.jsonl,.anchors/nnue-v3/distill-s3.jsonl --hidden 128 --buckets 1 --epochs 24 --batch 512 --lr 0.03 --seed 1 --out-dir .anchors/nnue-v3/run-b1-h128 --name horizon-nnue-v3-distill-h128
+bun scripts/nnue-export.mjs --run-dir .anchors/nnue-v3/run-b1-h128 --out src/lib/horizon/nnue_weights.ts --name horizon-nnue-v3-distill-h128
 bun scripts/nnue-validate.mjs --val .anchors/nnue-v3/holdout.jsonl
 ```
 
@@ -541,13 +541,13 @@ Score uncertainty is one standard error: `sqrt(p * (1 - p) / n)` with
 Committed changes on top of `c97ac31` (branch
 `freebuff/05bf43e05a2bf3d2b46bc13d`; not merged into `main`):
 
-- Modified: `src/lib/hs/board.ts`, `src/lib/hs/eval.ts`, `src/lib/hs/nnue.ts`,
-  `src/lib/hs/nnue_weights.ts`, `src/lib/hs/hs.test.ts`,
+- Modified: `src/lib/horizon/board.ts`, `src/lib/horizon/eval.ts`, `src/lib/horizon/nnue.ts`,
+  `src/lib/horizon/nnue_weights.ts`, `src/lib/horizon/horizon.test.ts`,
   `scripts/nnue-core.mjs`, `scripts/nnue-train.mjs`, `scripts/nnue-export.mjs`,
   `scripts/nnue-validate.mjs`, `scripts/benchmark-engine.mjs`, `package.json`,
   `README.md`, `AGENTS.md`, `REPORT.md`.
 - New: `scripts/verify.mjs`, `scripts/perft.mjs`.
-- Untouched: `src/lib/hs/search.ts`, `src/lib/hs/tables.ts`,
-  `src/lib/hs/time.ts`, `src/lib/hs/worker.ts`, `src/lib/engine.ts`.
+- Untouched: `src/lib/horizon/search.ts`, `src/lib/horizon/tables.ts`,
+  `src/lib/horizon/time.ts`, `src/lib/horizon/worker.ts`, `src/lib/engine.ts`.
 
 Previous round's report (commit `c97ac31`) is in git history.

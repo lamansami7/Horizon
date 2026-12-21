@@ -4,24 +4,27 @@
 // is never committed.
 //   SF_ELO=2500 TIME_MS=250 GAMES=16 SHARD=0 SHARDS=4 \
 //     OUT=.anchors/sf-results/elo2500-s0.json bun scripts/sf-arena.mjs
-// Knobs: HS_MS (default TIME_MS), HS_DEPTH (default 12), HS_MULTIPV (default 1),
-// HS_FRESH=1 (empty table every move; default is the shared persistent table),
+// Knobs: HORIZON_MS (default TIME_MS), HORIZON_DEPTH (default 12), HORIZON_MULTIPV (default 1),
+// HORIZON_FRESH=1 (empty table every move; default is the shared persistent table).
+// The pre-rename HS_MS / HS_DEPTH / HS_MULTIPV / HS_FRESH spellings are still
+// accepted as fallbacks when the HORIZON_* knob is unset (deprecated).
 // MAX_PLIES (default 120), SF_PATH, SF_THREADS, SF_HASH, SF_ELO, SF_UNLIMITED,
 // TIME_MS, GAMES, SHARD, SHARDS, OUT.
 import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { Chess } from "chess.js";
-import { searchPosition } from "../src/lib/hs/search.ts";
+import { searchPosition } from "../src/lib/horizon/search.ts";
 
 const ENV = process.env;
 const num = (k, d) => (ENV[k] === undefined ? d : Number(ENV[k]));
 const SF_PATH =
   ENV.SF_PATH ?? ".anchors/stockfish/stockfish/stockfish-linux-x86-64-universal";
 const TIME_MS = num("TIME_MS", 500);
-const HS_MS = num("HS_MS", TIME_MS);
-const HS_DEPTH = num("HS_DEPTH", 12);
-const HS_MULTIPV = num("HS_MULTIPV", 1);
+// Legacy HS_* fallbacks (deprecated): used only when the HORIZON_* knob is unset.
+const HORIZON_MS = num("HORIZON_MS", num("HS_MS", TIME_MS));
+const HORIZON_DEPTH = num("HORIZON_DEPTH", num("HS_DEPTH", 12));
+const HORIZON_MULTIPV = num("HORIZON_MULTIPV", num("HS_MULTIPV", 1));
 
 const OPENINGS = [
   ["e2e4", "e7e5", "g1f3", "b8c6"],
@@ -115,13 +118,13 @@ async function startStockfish() {
   };
 }
 
-let hsDepthSum = 0;
-let hsNodesSum = 0;
-let hsMoves = 0;
+let horizonDepthSum = 0;
+let horizonNodesSum = 0;
+let horizonMoves = 0;
 
 async function playGame(gameIndex) {
   // Each opening is played twice, once with each colour for Horizon.
-  const hsColor = gameIndex % 2 === 0 ? "w" : "b";
+  const horizonColor = gameIndex % 2 === 0 ? "w" : "b";
   const opening = OPENINGS[Math.floor(gameIndex / 2) % OPENINGS.length];
   const game = new Chess();
   const historyUci = [];
@@ -135,24 +138,24 @@ async function playGame(gameIndex) {
     while (!game.isGameOver() && game.history().length < num("MAX_PLIES", 120)) {
       let uci;
       const turn = game.turn();
-      if (turn === hsColor) {
+      if (turn === horizonColor) {
         const hist = game.history({ verbose: true });
         const position = {
           initialFen: hist[0]?.before ?? game.fen(),
           moves: hist.map((m) => m.lan),
         };
         const result = searchPosition(game.fen(), {
-          movetime: HS_MS,
-          depth: HS_DEPTH,
-          multipv: HS_MULTIPV,
+          movetime: HORIZON_MS,
+          depth: HORIZON_DEPTH,
+          multipv: HORIZON_MULTIPV,
           position,
-          fresh: ENV.HS_FRESH === "1",
+          fresh: ENV.HORIZON_FRESH === "1" || ENV.HS_FRESH === "1",
         });
         uci = result.bestMove;
-        hsDepthSum += result.depth ?? 0;
-        hsNodesSum += result.nodes ?? 0;
-        hsMoves += 1;
-        if (!uci) return { void: "HS no move", plies: historyUci.length, hsColor };
+        horizonDepthSum += result.depth ?? 0;
+        horizonNodesSum += result.nodes ?? 0;
+        horizonMoves += 1;
+        if (!uci) return { void: "HORIZON no move", plies: historyUci.length, horizonColor };
       } else {
         const r = await sf.move(historyUci);
         uci = r.uci;
@@ -168,14 +171,14 @@ async function playGame(gameIndex) {
       try {
         game.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || "q" });
       } catch (e) {
-        return { void: `illegal ${turn} ${uci}: ${e.message}`, plies: historyUci.length, hsColor };
+        return { void: `illegal ${turn} ${uci}: ${e.message}`, plies: historyUci.length, horizonColor };
       }
       historyUci.push(uci);
     }
     let score, reason;
     if (game.isCheckmate()) {
       const winner = game.turn() === "w" ? "b" : "w";
-      score = winner === hsColor ? 1 : 0;
+      score = winner === horizonColor ? 1 : 0;
       reason = "mate";
     } else if (game.isGameOver()) {
       score = 0.5;
@@ -188,7 +191,7 @@ async function playGame(gameIndex) {
       score,
       reason,
       plies: historyUci.length,
-      hsColor,
+      horizonColor,
       pgn: game.pgn({ maxWidth: 0 }),
       sf: { avgDepth: +(sfStats.depth / Math.max(1, sfStats.calls)).toFixed(1), avgNodes: Math.round(sfStats.nodes / Math.max(1, sfStats.calls)) },
     };
@@ -215,17 +218,17 @@ async function main() {
     }
     n++; sum += r.score;
     if (r.score === 1) w++; else if (r.score === 0) l++; else d++;
-    console.log(`game ${g} HS(${r.hsColor}) vs SF Elo ${ENV.SF_UNLIMITED ? "unlimited" : num("SF_ELO", 1500)}: ${r.score} ${r.reason} plies=${r.plies} SFavgD=${r.sf.avgDepth}`);
-    rows.push({ game: g, hsColor: r.hsColor, score: r.score, reason: r.reason, plies: r.plies, pgn: r.pgn, sf: r.sf });
+    console.log(`game ${g} HORIZON(${r.horizonColor}) vs SF Elo ${ENV.SF_UNLIMITED ? "unlimited" : num("SF_ELO", 1500)}: ${r.score} ${r.reason} plies=${r.plies} SFavgD=${r.sf.avgDepth}`);
+    rows.push({ game: g, horizonColor: r.horizonColor, score: r.score, reason: r.reason, plies: r.plies, pgn: r.pgn, sf: r.sf });
   }
   const elapsed = ((Date.now() - t0) / 1000).toFixed(0);
   console.log(`SUMMARY shard=${shard}/${shards} games=${n} score=${sum}/${n} (${((100 * sum) / Math.max(1, n)).toFixed(1)}%) W-D-L=${w}-${d}-${l} elapsed=${elapsed}s`);
-  if (hsMoves) console.log(`HS_AVG depth=${(hsDepthSum / hsMoves).toFixed(1)} nodes=${Math.round(hsNodesSum / hsMoves)} time=${HS_MS}ms`);
+  if (horizonMoves) console.log(`HORIZON_AVG depth=${(horizonDepthSum / horizonMoves).toFixed(1)} nodes=${Math.round(horizonNodesSum / horizonMoves)} time=${HORIZON_MS}ms`);
   if (ENV.OUT) {
     await mkdir(dirname(ENV.OUT), { recursive: true });
     await writeFile(
       ENV.OUT,
-      JSON.stringify({ cfg: { sfElo: ENV.SF_UNLIMITED ? null : num("SF_ELO", 1500), timeMs: TIME_MS, hsMs: HS_MS, hsDepth: HS_DEPTH, hsMultipv: HS_MULTIPV }, n, sum, w, d, l, rows }, null, 2),
+      JSON.stringify({ cfg: { sfElo: ENV.SF_UNLIMITED ? null : num("SF_ELO", 1500), timeMs: TIME_MS, horizonMs: HORIZON_MS, horizonDepth: HORIZON_DEPTH, horizonMultipv: HORIZON_MULTIPV }, n, sum, w, d, l, rows }, null, 2),
     );
   }
   process.exit(0);

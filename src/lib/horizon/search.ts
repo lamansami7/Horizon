@@ -49,7 +49,7 @@ const MATE_BOUND = 29000;
 const MAX_PLY = 128;
 const ABORT = { aborted: true } as const;
 
-export type HsAnalyzeOptions = {
+export type HorizonAnalyzeOptions = {
   /** Fixed time per move in ms. Takes priority over the clock fields. */
   movetime?: number;
   /** Clock time left in ms and increment per move; used when movetime is absent. */
@@ -65,6 +65,9 @@ export type HsAnalyzeOptions = {
   /** Enable neural evaluation for this and later searches (classical stays the default). */
   nnue?: boolean;
 };
+
+/** @deprecated Renamed to {@link HorizonAnalyzeOptions} in the HORIZON rename. Kept as a compatibility alias for existing importers. */
+export type HsAnalyzeOptions = HorizonAnalyzeOptions;
 
 export type SearchInfo = (result: EngineResult) => void;
 
@@ -405,7 +408,7 @@ const sharedTmpScores = new Int32Array(256);
 const sharedTmpPvs: (number[] | null)[] = new Array(256).fill(null);
 const sharedTmpUsed = new Uint8Array(256);
 
-export class HsSearch {
+export class HorizonSearch {
   private readonly board: Board;
   private readonly tt = sharedTT;
   private readonly killers = sharedKillers;
@@ -441,7 +444,7 @@ export class HsSearch {
     if (nnueActive()) this.board.refreshAcc();
   }
 
-  analyze(options: HsAnalyzeOptions, onInfo?: SearchInfo): EngineResult {
+  analyze(options: HorizonAnalyzeOptions, onInfo?: SearchInfo): EngineResult {
     const started = performance.now();
     const movetime = Math.max(1, allocateMoveTime(options, this.sideToMove === WHITE));
     const margin = Math.min(30, Math.max(2, Math.floor(movetime * 0.03)));
@@ -1052,13 +1055,16 @@ export class HsSearch {
   }
 }
 
+/** @deprecated Renamed to {@link HorizonSearch} in the HORIZON rename. Kept as a compatibility alias for existing importers. */
+export const HsSearch = HorizonSearch;
+
 /** One-shot search used by the worker, tests and benchmark scripts. */
 export function searchPosition(
   fen: string,
-  options: HsAnalyzeOptions,
+  options: HorizonAnalyzeOptions,
   onInfo?: SearchInfo,
 ): EngineResult {
   if (options.nnue !== undefined) setNnueEnabled(options.nnue);
-  const search = new HsSearch(fen, options.position);
+  const search = new HorizonSearch(fen, options.position);
   return search.analyze(options, onInfo);
 }

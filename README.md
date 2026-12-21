@@ -10,20 +10,20 @@ This repo is for maximum playing strength only. The engine must play like a ches
 
 Horizon does not beat full-strength Stockfish yet. Work is in progress.
 
-Measured with the final build of this round (on top of commit `c97ac31`), 48 or 96 games per match, both colours, 2 shards. The Stockfish matches use Stockfish 19 at 250 ms per move with Horizon's default depth cap of 12 (`HS_DEPTH=12`). The A/B and NNUE matches use 100 ms per move with no depth cap:
+Measured with the final build of this round (on top of commit `c97ac31`), 48 or 96 games per match, both colours, 2 shards. The Stockfish matches use Stockfish 19 at 250 ms per move with Horizon's default depth cap of 12 (`HORIZON_DEPTH=12`). The A/B and NNUE matches use 100 ms per move with no depth cap:
 
 | Match | Score | W-D-L | Notes |
 | ----- | ----- | ----- | ----- |
 | A/B vs commit `c97ac31` (96 games) | **48/96 = 50.0% ±5.1%** | 24-48-24 | avg depth 12.32 vs 12.22; 127,916 vs 122,325 nodes/move |
 | Stockfish 19, strength dial 2900 (48 games) | **14.5/48 = 30.2% ±6.6%** | 1-27-20 | Horizon depth 11.5-11.6; about 159-169k nodes/move |
 | Full-strength Stockfish 19 (48 games) | **2.5/48 = 5.2% ±3.2%** | 0-5-43 | Horizon depth 11.5; 171-178k nodes/move |
-| Old bundled NNUE (`hs-nnue-v3-distill-h128`) vs classical (100 ms, 48 games) | **13/48 = 27.1% ±6.4%** | 2-22-24 | Audit-round baseline; depth 10.72 vs 11.74 |
+| Old bundled NNUE (`horizon-nnue-v3-distill-h128`) vs classical (100 ms, 48 games) | **13/48 = 27.1% ±6.4%** | 2-22-24 | Audit-round baseline; depth 10.72 vs 11.74 |
 | NNUE 2.0 blend 0.5 vs old bundled NNUE (100 ms, 48 games) | **34.5/48 = 71.9% ±6.5%** | 22-25-1 | New bundled model + classical blend; depth 9.6 vs 8.9 |
 | NNUE 2.0 blend 0.5 vs classical (fixed depth 6, 48 games) | **27.5/48 = 57.3% ±7.1%** | 14-27-7 | Equal depth; better move choice |
 | NNUE 2.0 blend 0.5 vs classical (100 ms, 48 games) | **20.5/48 = 42.7% ±7.1%** | 4-33-11 | Slower eval: depth 9.8 vs 11.5 |
 | NNUE 2.0 pure vs old bundled NNUE (fixed depth 6, 48 games) | **15.5/48 = 32.3% ±6.8%** | 4-23-21 | Pure new model plays worse at equal depth |
 
-Uncertainty is one standard error, `sqrt(p * (1 - p) / n)`. The NNUE 2.0 matches used 24 openings (48 distinct opening-colour pairs split across two shards); the harness now has 48 openings (96 distinct pairs). Earlier matches use 12 openings with the second shard repeating the first shard's 24 pairs, so their standard errors are slightly optimistic. The A/B baseline is the engine at commit `c97ac31` (`.anchors/hs-baseline`). The NNUE 2.0 blend clearly beats the old bundled NNUE, but it is still weaker than classical at 100 ms; classical stays the default and NNUE stays optional.
+Uncertainty is one standard error, `sqrt(p * (1 - p) / n)`. The NNUE 2.0 matches used 24 openings (48 distinct opening-colour pairs split across two shards); the harness now has 48 openings (96 distinct pairs). Earlier matches use 12 openings with the second shard repeating the first shard's 24 pairs, so their standard errors are slightly optimistic. The A/B baseline is the engine at commit `c97ac31` (`.anchors/horizon-baseline`). The NNUE 2.0 blend clearly beats the old bundled NNUE, but it is still weaker than classical at 100 ms; classical stays the default and NNUE stays optional.
 
 What the numbers say:
 
@@ -41,7 +41,7 @@ This round reworked the optional neural evaluation, its training pipeline and it
 
 - **Runtime:** version 3 models with 16 or 64 own-king buckets (versions 1 and 2 still load), accumulator stride = hidden size, undo slots sized `2 * hidden`, exact 2^18-entry NNUE evaluation cache (3 MiB, cleared on model install), residual model support (`classical + scale * network`), model metadata can carry a recommended default `blend`, and `nnueStatus()` reports version, buckets, hidden, blend and residual scale.
 - **Data and training:** 403,504 Stockfish 19 static-evaluation labels and 368,996 depth-8 search labels over 4,755 and 4,027 games. Static labels proved better for this small network. Added mirror augmentation, Huber loss, balanced-position weighting, early stopping with patience, selectable validation metric, dataset statistics, and band metrics (<100 / 100-400 / >=400 cp).
-- **Bundled model:** `hs-nnue-v4-static-b6-h32` (version 2, 6 king buckets, hidden 32, 147,488 int8 weights, 196,652 base64 chars, checksum 3539831071, 352,144 training samples, `blend: 0.5` default). Disjoint-holdout RMSE against Stockfish static (14,253 positions; 2,203 overlapping FENs removed): 205.8 pure, 199.6 at blend 0.5, vs 215.1 classical and 222.0 old bundled. The old bundled model was `hs-nnue-v3-distill-h128`.
+- **Bundled model:** `horizon-nnue-v4-static-b6-h32` (version 2, 6 king buckets, hidden 32, 147,488 int8 weights, 196,652 base64 chars, checksum 3539831071, 352,144 training samples, `blend: 0.5` default). Disjoint-holdout RMSE against Stockfish static (14,253 positions; 2,203 overlapping FENs removed): 205.8 pure, 199.6 at blend 0.5, vs 215.1 classical and 222.0 old bundled. The old bundled model was `horizon-nnue-v3-distill-h128`.
 - **Speed:** the new bundled model runs at about 0.65x classical nodes per second (0.64-0.67x across runs; old bundled: 0.41-0.43x). The runtime rewrite alone showed no clear speed advantage over the old runtime in paired tests; the gain comes from hidden 32 and the exact cache (repeated evaluation 7.5x faster in a microbench).
 - **Matches:** 48 games, both colours, 24 openings used in these matches (harness now has 48 openings for 96-game runs). New blend 0.5 vs old bundled NNUE at 100 ms: **71.9% ±6.5%** (22-25-1). New blend vs classical: 57.3% ±7.1% at fixed depth 6, 42.7% ±7.1% at 100 ms (depth 9.8 vs 11.5). Pure new model vs classical at fixed depth 7: 20.8% ±5.9% (effective ±8.3% with 24 duplicated pairs); pure new vs old bundled at fixed depth 6: 32.3%. Residual model vs classical at fixed depth 6: 39.6%. NNUE stays optional and classical stays the default.
 - **Checks:** 52 unit tests, `bun run typecheck`, `bun run verify`, `bun run perft`, `bun run benchmark`, and `bun scripts/nnue-validate.mjs` all pass. Validation covers metadata/corruption, 512 bucket-geometry cases (1/6/16/64 buckets), runtime-vs-reference inference (507 positions, 0 mismatches), accumulator consistency through castling/en passant/promotions/null moves/unmake, antisymmetry, colour reversal, cache exactness and clearing, fallback, float-vs-int checkpoint (delta 0.16 cp) and synthetic v1/v2/v3 models with 1/6/16/64 buckets.
@@ -59,7 +59,7 @@ Audit findings and fixes that were kept:
 - **Zobrist hash had only 32 effective bits (fixed).** `makeRng` used xorshift32 for both halves of the 64-bit key. Xorshift32 is linear over GF(2) and both generators ran in lockstep, so a combination of keys that cancelled in the low half also cancelled in the high half. A real collision was found: `r3k2r/p1ppqpb1/bn2p1p1/3PN3/1p2P1n1/2N4p/PPPBBPPP/R4K1R b kq - 1 2` and `r1bq1rk1/pp2bppp/2n1pn2/3p4/3P4/1P1BPN2/P2NQPPP/R1B2RK1 b - - 0 9` had the same 64-bit key. The generator is now a counter passed through a non-linear murmur3-style bit mixer for each half. The collision pair now differs, a unit test checks it plus deterministic random playouts (0 false collisions), and fixed-depth search results are unchanged apart from placement effects from the new keys.
 - **Exact classical evaluation cache.** `evaluateClassical` now uses a direct-mapped cache of 2^18 entries (3 MiB: two 32-bit keys and one 32-bit score per entry). The classical score depends only on the position, so cached values are exact; NNUE scores are never cached. `evaluateClassicalFresh` and `evalCacheHas` are exported for tests, and a unit test checks cached versus fresh scores through moves and unmake.
 - **Insufficient-material cache.** `isDrawByRule()` recomputed the dead-position test at every node. The result is now cached in `Board` and invalidated only on a capture or promotion, saved and restored through `makeMove`/`unmakeMove`, and reset in `loadFen`. A unit test checks the capture sequence.
-- **NNUE version 2 (king buckets) support, faster runtime, refreshed model.** `nnue.ts`, `board.ts` and the training scripts now support 6 own-king buckets (version 1 models still load). Accumulators are rebuilt for a perspective when its king changes bucket; save/restore and inference are faster. The bundled model was retrained (`hs-nnue-v3-distill-h128`): it generalizes slightly better than the old `hs-nnue-v2-distill-h128` on 17,963 unseen positions (RMSE 54.35 vs 54.99 cp). See the NNUE section below.
+- **NNUE version 2 (king buckets) support, faster runtime, refreshed model.** `nnue.ts`, `board.ts` and the training scripts now support 6 own-king buckets (version 1 models still load). Accumulators are rebuilt for a perspective when its king changes bucket; save/restore and inference are faster. The bundled model was retrained (`horizon-nnue-v3-distill-h128`): it generalizes slightly better than the old `horizon-nnue-v2-distill-h128` on 17,963 unseen positions (RMSE 54.35 vs 54.99 cp). See the NNUE section below.
 - **Testing system.** Unit tests grew from 42 to 47 (Zobrist keys, eval cache exactness, insufficient-material cache, NNUE/classical cache isolation, synthetic king-bucket accumulator test with king walk, castling, loadFen/setPosition, random playouts and unmake). Two reproducible verification scripts are now committed: `scripts/perft.mjs` (deep perft + make/unmake restore checks) and `scripts/verify.mjs` (random playouts against chess.js, hash consistency, eval mirror symmetry, make/unmake, and NNUE accumulator consistency). `scripts/nnue-validate.mjs` now also validates a synthetic version 2 king-bucket model, checks the bucket geometry against the trainer reference on all 128 king squares, and runs random playouts under the version 2 model. `scripts/benchmark-engine.mjs` gained a fixed tactical suite.
 - **Rejected and removed:** connected passed pawns + rook behind passed pawn evaluation terms (48-game A/B: 22.5/48 = 46.9% ±7.2%, W-D-L 11-23-14; reverted); storing static eval in the transposition table (4 MiB; paired benchmark 1.028x median / 0.988x min; reverted); starting the repetition loop at distance 4 (changed fixed-depth search results; reverted); king-bucket networks (much worse validation and holdout error; not bundled).
 
@@ -73,19 +73,19 @@ Memory: the transposition table is still 2^21 entries (about 27 MB); the evaluat
 
 ## Neural evaluation (NNUE, optional, off by default)
 
-`src/lib/hs/nnue.ts` and `nnue_weights.ts` hold an original NNUE-style evaluation. NNUE is optional; classical stays the default.
+`src/lib/horizon/nnue.ts` and `nnue_weights.ts` hold an original NNUE-style evaluation. NNUE is optional; classical stays the default.
 
 - **Inputs and versions:** 768 half-relative piece-square inputs per perspective (6 piece types x 2 colours x 64 squares, rank-flipped for the black perspective), one clipped-ReLU hidden layer (up to 128 units, clamp 2.0), shared integer output layer, antisymmetric score `out(stm) - out(enemy)`. Version 1 has 1 own-king bucket; version 2 has 6 own-king buckets; version 3 has 16 or 64 own-king buckets (exact own-king square). The own-king bucket selects the first-layer weights, and a king move that changes bucket rebuilds that perspective's accumulator.
 - **Accumulators and cache:** accumulator stride equals the model's hidden size (`Int16Array`, two perspectives); undo slots are `MAX_HISTORY * 2 * hidden`. A monotonic generation counter refreshes stale boards when NNUE is toggled or a model is installed. `nnueEvaluate` keeps a direct-mapped exact 2^18-entry cache (3 MiB) keyed by the full Zobrist pair; it is cleared when a model is installed. The classical cache is separate.
 - **Quantization:** int8 weights (QA=32, QB=128), int16 accumulators, integer inference only. Score in cp = symmetric round(out * 25 / 1024), clamped to +-32000.
 - **Model file and metadata:** base64 weights + metadata: version, name, hidden, buckets, checksum (FNV-1a), plus optional teacher, description, trainedSamples, valRmse, quantization, residual scale and recommended default `blend` (0 < blend <= 1). `decodeNnueModel` validates metadata, dimensions, base64 and checksum; any failure disables NNUE and the classical evaluation is used. `installNnueModel` applies the model's default blend, overwriting any earlier user-set blend. `setNnueBlend(w)` mixes classical and NNUE: `w = 1` is pure NNUE, `w = 0` is pure classical. Models with `residual > 0` predict a correction added to the classical score: `classical + residual * w * network`.
-- **Bundled model `hs-nnue-v4-static-b6-h32`:** version 2, 6 king buckets, hidden 32, 147,488 int8 weights (196,652 base64 chars, checksum 3539831071), teacher "Stockfish 19 static evaluation (eval command)", 390,870 kept samples (352,144 train / 38,726 val by whole game), best epoch 10, trainer int val RMSE 180.92 on the 20,000-sample validation subset used by the old trainer default, export re-measured val RMSE 178.91 on the full validation split, metadata default `blend: 0.5`. The previous bundled model was `hs-nnue-v3-distill-h128` (version 1, hidden 128, 98,432 weights, 131,244 base64 chars, checksum 402487196).
+- **Bundled model `horizon-nnue-v4-static-b6-h32`:** version 2, 6 king buckets, hidden 32, 147,488 int8 weights (196,652 base64 chars, checksum 3539831071), teacher "Stockfish 19 static evaluation (eval command)", 390,870 kept samples (352,144 train / 38,726 val by whole game), best epoch 10, trainer int val RMSE 180.92 on the 20,000-sample validation subset used by the old trainer default, export re-measured val RMSE 178.91 on the full validation split, metadata default `blend: 0.5`. The previous bundled model was `horizon-nnue-v3-distill-h128` (version 1, hidden 128, 98,432 weights, 131,244 base64 chars, checksum 402487196).
 - **Accuracy on the disjoint holdout** (14,253 positions from 178 games; 2,203 of 16,456 FENs removed because they also appear in training files; Stockfish 19 static labels; RMSE / MAE in cp). The holdout also guided model and blend choice, so treat these numbers as exploratory:
 
 | Evaluator | Overall RMSE / MAE | Quiet `<150` RMSE / MAE |
 | --- | --- | --- |
 | Classical HCE | 215.1 / 156.8 | 117.2 / 76.1 |
-| Old bundled `hs-nnue-v3-distill-h128` | 222.0 / 163.8 | 125.1 / 84.2 |
+| Old bundled `horizon-nnue-v3-distill-h128` | 222.0 / 163.8 | 125.1 / 84.2 |
 | Static b6-h32, pure (bundled) | 205.8 / 153.9 | 120.8 / 86.1 |
 | **Static b6-h32, blend 0.5 (bundled default)** | **199.6 / 147.7** | 110.0 / 73.5 |
 | Residual b6-h32, classical + 0.75*residual | 202.9 / 150.0 | 105.8 / 70.1 |
@@ -138,19 +138,19 @@ Endgame knowledge is part of the classical evaluation: endgame piece-square tabl
 - Search: iterative deepening alpha-beta, aspiration windows, principal variation search, MultiPV, a transposition table shared across moves (2^21 entries, about 27 MB), null-move pruning, reverse futility pruning, razoring, futility and late-move pruning, static exchange evaluation, late-move reductions, killer/history/countermove ordering, quiescence search with transposition table, check extension.
 - Time management: fixed time per move or clock time with increment and optional moves-to-go; always returns a completed legal best move.
 - Optional NNUE evaluation (off by default): versions 1, 2 (6 king buckets) and 3 (16 or 64 king buckets), incremental accumulators with hidden-size stride, exact 2^18 NNUE cache, quantized integer inference, residual models, model metadata with default blend, validated model loading.
-- Runs in a browser Web Worker (`src/lib/hs/worker.ts`; wrapper and types in `src/lib/engine.ts`).
+- Runs in a browser Web Worker (`src/lib/horizon/worker.ts`; wrapper and types in `src/lib/engine.ts`).
 
 ## Files
 
-- `src/lib/hs/board.ts` — bitboard board, move generation, hash, repetition and draw rules, insufficient-material cache, NNUE accumulator hooks.
-- `src/lib/hs/tables.ts` — material and piece-square tables.
-- `src/lib/hs/eval.ts` — classical position scoring, exact evaluation cache, NNUE/classical switch.
-- `src/lib/hs/nnue.ts` — NNUE features (1/6/16/64 king buckets), model validation, accumulators, exact cache, integer inference, residual and blend support.
-- `src/lib/hs/nnue_weights.ts` — bundled quantized model `hs-nnue-v4-static-b6-h32` (generated by the training pipeline).
-- `src/lib/hs/search.ts` — transposition table, static exchange evaluation and search.
-- `src/lib/hs/time.ts` — move-time allocation from a fixed limit or clock + increment.
-- `src/lib/hs/worker.ts` — browser Web Worker entry point.
-- `src/lib/hs/hs.test.ts` — engine tests (52, including the Web Worker message protocol, stale-accumulator refresh, rules edge cases, evaluation symmetry, Zobrist keys, eval cache, insufficient-material cache, NNUE/classical cache isolation, king-bucket accumulators, 16-bucket version 3, NNUE cache, residual models, metadata blend and time allocation).
+- `src/lib/horizon/board.ts` — bitboard board, move generation, hash, repetition and draw rules, insufficient-material cache, NNUE accumulator hooks.
+- `src/lib/horizon/tables.ts` — material and piece-square tables.
+- `src/lib/horizon/eval.ts` — classical position scoring, exact evaluation cache, NNUE/classical switch.
+- `src/lib/horizon/nnue.ts` — NNUE features (1/6/16/64 king buckets), model validation, accumulators, exact cache, integer inference, residual and blend support.
+- `src/lib/horizon/nnue_weights.ts` — bundled quantized model `horizon-nnue-v4-static-b6-h32` (generated by the training pipeline).
+- `src/lib/horizon/search.ts` — transposition table, static exchange evaluation and search.
+- `src/lib/horizon/time.ts` — move-time allocation from a fixed limit or clock + increment.
+- `src/lib/horizon/worker.ts` — browser Web Worker entry point.
+- `src/lib/horizon/horizon.test.ts` — engine tests (52, including the Web Worker message protocol, stale-accumulator refresh, rules edge cases, evaluation symmetry, Zobrist keys, eval cache, insufficient-material cache, NNUE/classical cache isolation, king-bucket accumulators, 16-bucket version 3, NNUE cache, residual models, metadata blend and time allocation).
 - `src/lib/engine.ts` — worker wrapper and result/option types.
 - `scripts/benchmark-engine.mjs` — quick tactical suite (mates, promotion, hanging piece, opening search) and speed check.
 - `scripts/verify.mjs` — random playouts vs chess.js (legal moves, hash, eval symmetry, make/unmake) and NNUE accumulator check.
@@ -161,7 +161,7 @@ Endgame knowledge is part of the classical evaluation: endgame piece-square tabl
 - `NNUE_AUDIT.md`, `NNUE_ARCHITECTURE.md`, `NNUE_TRAINING_REPORT.md`, `NNUE_BENCHMARKS.md`, `NNUE_MATCH_RESULTS.md` — NNUE 2.0 audit, design, training, speed and match reports.
 - `scripts/sf-arena.mjs` — match runner against Stockfish 19 (development only).
 - `scripts/ab-arena.mjs` — A/B match runner against a saved engine copy (development only).
-- `scripts/snapshot-baseline.sh` — saves the current engine into `.anchors/hs-baseline/` for an A/B match.
+- `scripts/snapshot-baseline.sh` — saves the current engine into `.anchors/horizon-baseline/` for an A/B match.
 - `REPORT.md` — this round's technical report: audit, changes, NNUE comparison, matches, speed, checks.
 
 ## Run
@@ -190,7 +190,7 @@ searchPosition(fen, { wtime: 60000, btime: 60000, winc: 100, binc: 100, depth: 6
 
 ## Testing and benchmark methodology
 
-- Unit tests (`src/lib/hs/hs.test.ts`) are small, deterministic checks for rules, evaluation terms, search tactics, NNUE state and the worker protocol.
+- Unit tests (`src/lib/horizon/horizon.test.ts`) are small, deterministic checks for rules, evaluation terms, search tactics, NNUE state and the worker protocol.
 - Perft (`scripts/perft.mjs`): the engine's legal move generator is checked against the standard reference counts: start position, Kiwipete, position 3 (ep/pins), position 4 and its mirror (promotions/castling), position 5, and position 6, up to depth 4, and depth 5 on the start position and position 3 (`PERFT_DEEP=1`). `makeMove`/`unmakeMove` is checked for exact state restore at every leaf (6,723 checks, 0 errors).
 - Independent move-generation check (`scripts/verify.mjs`): 300 random games against chess.js (20,772 positions) compare the full legal move lists, the incremental hash against a full recompute and a fresh `Board(fen)`, mirror symmetry of the classical evaluation, and make/unmake state restore. A second pass with NNUE enabled plays 80 random games (4,738 positions) and checks the accumulators against a full refresh and a fresh board.
 - Benchmark: a fixed-depth search (node count and best move) or a fixed-time search (depth and nodes per second), plus a fixed tactical suite: mate in one, hanging queen, back-rank mate, Scholar's mate, queen mate on f7, promote to win, win the hanging rook. Because this VM is shared and noisy, speed comparisons use paired interleaved runs that alternate which build goes first, and exact changes must keep the best moves, scores and PVs identical. Warm repeated-position benchmarks overstate the evaluation-cache gain for real games; cold single-search benchmarks and match node counts give the in-game rate.
@@ -219,7 +219,7 @@ SF_ELO=2900 TIME_MS=250 GAMES=48 SHARD=0 SHARDS=2 \
   OUT=.anchors/sf-results/elo2900-s0.json bun scripts/sf-arena.mjs
 ```
 
-Knobs: `TIME_MS` (time per move, default 500), `HS_MS` (default `TIME_MS`), `HS_DEPTH` (default 12), `HS_MULTIPV` (default 1), `HS_FRESH=1` (empty table every move; default is the shared persistent table), `MAX_PLIES` (default 120), `SF_ELO`, `SF_UNLIMITED`, `SF_PATH`, `SF_THREADS`, `SF_HASH`, `GAMES`, `SHARD`, `SHARDS`, `OUT`.
+Knobs: `TIME_MS` (time per move, default 500), `HORIZON_MS` (default `TIME_MS`), `HORIZON_DEPTH` (default 12), `HORIZON_MULTIPV` (default 1), `HORIZON_FRESH=1` (empty table every move; default is the shared persistent table), `MAX_PLIES` (default 120), `SF_ELO`, `SF_UNLIMITED`, `SF_PATH`, `SF_THREADS`, `SF_HASH`, `GAMES`, `SHARD`, `SHARDS`, `OUT`.
 
 A/B match against a saved baseline copy:
 
@@ -242,7 +242,7 @@ bun scripts/nnue-train.mjs --data .anchors/nnue2/data/static-s0.jsonl,.anchors/n
   --teacher "Stockfish 19 static evaluation (eval command)" --out-dir .anchors/nnue2/run-static-b6-h32
 # Export with the validated default blend
 bun scripts/nnue-export.mjs --run-dir .anchors/nnue2/run-static-b6-h32 \
-  --out src/lib/hs/nnue_weights.ts --name hs-nnue-v4-static-b6-h32 --blend 0.5
+  --out src/lib/horizon/nnue_weights.ts --name horizon-nnue-v4-static-b6-h32 --blend 0.5
 # Two-process match: new blend vs old bundled NNUE at 100 ms per move
 CAND=nnue CAND_BLEND=0.5 OPP=nnue:<path-to-old-model.ts> TIME_MS=100 GAMES=48 SHARDS=2 \
   OUT=.anchors/nnue2/matches/example.json bun scripts/nnue-match.mjs
@@ -255,20 +255,28 @@ Use `--buckets 1`, `6`, `16` or `64` (model versions 1, 2 and 3). `scripts/nnue-
 - Horizon is still several plies shallower than full-strength Stockfish and its evaluation is much less accurate. It does not beat Stockfish.
 - 48-game matches have about ±7% noise near 50%; most small changes cannot be proven with 48 games. Use 96+ games for small terms.
 - No opening book, no endgame tablebases, no search threads (one browser worker, one search thread).
-- NNUE is optional and off by default. The bundled model (`hs-nnue-v4-static-b6-h32`, default blend 0.5 with classical) beats the old bundled NNUE (71.9% at 100 ms) and wins at equal depth against classical (57.3%), but at 100 ms it loses to classical (42.7%) because it is slower (about 0.54x NPS for the blend). Pure NNUE plays worse than the blend.
+- NNUE is optional and off by default. The bundled model (`horizon-nnue-v4-static-b6-h32`, default blend 0.5 with classical) beats the old bundled NNUE (71.9% at 100 ms) and wins at equal depth against classical (57.3%), but at 100 ms it loses to classical (42.7%) because it is slower (about 0.54x NPS for the blend). Pure NNUE plays worse than the blend.
 - The transposition table does not store the halfmove clock (standard approximation), and the fifty-move rule is treated as a draw at halfmove 100 except when the last move is checkmate.
 - The deadline check runs every 512 nodes, so a search can overshoot its deadline by a very small amount. The engine still returns its last completed legal move.
 - The classical cache (3 MiB) and NNUE cache (3 MiB) are static module memory, allocated even when only one evaluation is used.
 
 ## Name and identifiers
 
-The project is called HORIZON (normal text: Horizon). It was renamed from HS Engine. The repository is now `lamansami7/Horizon`. The following identifiers keep the old name on purpose, so imports, saved models, match logs and baselines do not break:
+The project is called HORIZON (normal text: Horizon). It was renamed from HS Engine, and the complete rename to HORIZON identifiers is done throughout the source, scripts and docs:
 
-- the source folder `src/lib/hs/`, the test file `src/lib/hs/hs.test.ts`, and the search class `HsSearch`;
-- NNUE model ids (`hs-nnue-v1-distill-h128`, `hs-nnue-v2-distill-h128`, `hs-nnue-v3-distill-h128`, `hs-nnue-v4-static-b6-h32`) and the `hs-nnue-*` default trainer model names;
-- development-only harness tags: environment knobs `HS_MS`, `HS_DEPTH`, `HS_MULTIPV`, `HS_FRESH`, log labels `HS_AVG`, `HS(w)`, `HS(b)`, the `"HS no move"` reason string, and the baseline folder `.anchors/hs-baseline`.
+- the source folder is `src/lib/horizon/` and the test file is `src/lib/horizon/horizon.test.ts`; the search class is `HorizonSearch` and its options type is `HorizonAnalyzeOptions`;
+- NNUE model ids use the `horizon-nnue-*` prefix (bundled model: `horizon-nnue-v4-static-b6-h32`; earlier models: `horizon-nnue-v1-distill-h128`, `horizon-nnue-v2-distill-h128`, `horizon-nnue-v3-distill-h128`) and trainer defaults use the same prefix;
+- development harness tags use `HORIZON_*` environment knobs (`HORIZON_MS`, `HORIZON_DEPTH`, `HORIZON_MULTIPV`, `HORIZON_FRESH`), log labels `HORIZON_AVG`, `HORIZON(w)`, `HORIZON(b)`, the `"HORIZON no move"` reason string, and the baseline folder `.anchors/horizon-baseline`.
 
-Product-facing text, comments, error messages, test suite names, docs and the package name use Horizon. The dev harness tags above are the only old labels left in tool output.
+Backward compatibility, kept deliberately and marked `@deprecated` / legacy in the code:
+
+- `HsSearch` and `HsAnalyzeOptions` remain as deprecated aliases in `src/lib/horizon/search.ts` for existing importers;
+- `scripts/sf-arena.mjs` still accepts the legacy `HS_MS`, `HS_DEPTH`, `HS_MULTIPV` and `HS_FRESH` environment knobs when the `HORIZON_*` knob is unset;
+- NNUE models exported under the previous `hs-nnue-*` names still decode (the model name is metadata, not covered by the checksum); the loader and the export/training encoder report them under the canonical `horizon-nnue-*` prefix. A unit test covers this.
+
+Local (gitignored) artifacts: if you have pre-rename folders, move them once — this preserves all data: `mv .anchors/hs-baseline .anchors/horizon-baseline` and `mv .anchors/hs-v0 .anchors/horizon-v0`. Old match JSON files in `.anchors/` still use the old `hsMs`/`hsDepth`/`hsColor` keys; new runs write `horizonMs`/`horizonDepth`/`horizonColor`.
+
+Product-facing text, comments, error messages, test suite names, docs and the package name (`horizon`, private) use Horizon.
 
 ## Rules for engine work
 

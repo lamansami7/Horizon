@@ -31,10 +31,10 @@ binary stay in ignored folders and are never committed or published.
 
 | Part | Files | State |
 | --- | --- | --- |
-| Runtime | `src/lib/hs/nnue.ts`, `nnue_weights.ts`, hooks in `board.ts`, switch in `eval.ts` | Version 1 (768 half-relative piece-square inputs, hidden 128, clipped ReLU at 2.0, int8 weights QA=32/QB=128, int16 accumulators). Version 2 (6 own-king buckets) decoded and validated but not bundled. NNUE off by default, classical evaluation always the fallback. |
-| Bundled model | `hs-nnue-v3-distill-h128` | 98,432 int8 weights (131,244 base64 bytes), hidden 128, version 1. |
+| Runtime | `src/lib/horizon/nnue.ts`, `nnue_weights.ts`, hooks in `board.ts`, switch in `eval.ts` | Version 1 (768 half-relative piece-square inputs, hidden 128, clipped ReLU at 2.0, int8 weights QA=32/QB=128, int16 accumulators). Version 2 (6 own-king buckets) decoded and validated but not bundled. NNUE off by default, classical evaluation always the fallback. |
+| Bundled model | `horizon-nnue-v3-distill-h128` | 98,432 int8 weights (131,244 base64 bytes), hidden 128, version 1. |
 | Training pipeline | `scripts/nnue-core.mjs`, `nnue-data.mjs`, `nnue-train.mjs`, `nnue-export.mjs`, `nnue-validate.mjs` | JSONL data generation, exact-FEN dedupe, game-level split, dense Adam + cosine LR, int8 quantization, export, validation script. |
-| Tests | `src/lib/hs/hs.test.ts` (47 tests), `scripts/verify.mjs`, `scripts/perft.mjs`, `scripts/nnue-validate.mjs` | Accumulators, king-bucket synthetic model, fallback, antisymmetry, checksum/serialization, speed. |
+| Tests | `src/lib/horizon/horizon.test.ts` (47 tests), `scripts/verify.mjs`, `scripts/perft.mjs`, `scripts/nnue-validate.mjs` | Accumulators, king-bucket synthetic model, fallback, antisymmetry, checksum/serialization, speed. |
 
 ## 2. Measured baseline
 
@@ -52,8 +52,8 @@ see correction note):
 | Evaluator | RMSE vs Stockfish depth-8 | MAE | Bias | Sign accuracy (|cp| >= 50) |
 | --- | --- | --- | --- | --- |
 | Classical HCE (default) | 265.66 cp | 193.21 | -58.57 | 87.2% |
-| Old bundled NNUE `hs-nnue-v3-distill-h128` | 271.84 cp | 199.02 | -62.75 | 85.0% |
-| Previous NNUE `hs-nnue-v2-distill-h128` | 271.47 cp | 198.79 | -62.85 | 85.6% |
+| Old bundled NNUE `horizon-nnue-v3-distill-h128` | 271.84 cp | 199.02 | -62.75 | 85.0% |
+| Previous NNUE `horizon-nnue-v2-distill-h128` | 271.47 cp | 198.79 | -62.85 | 85.6% |
 
 On the same holdout labelled with Stockfish 19 **static** evaluation (16,456
 positions; see section 4 about labels; overlap with training found later):
