@@ -384,10 +384,75 @@ describe("Horizon NNUE subsystem", () => {
       const freshCastle = new Board(castle.fen());
       freshCastle.refreshAcc();
       expect(evaluate(castle)).toBe(evaluate(freshCastle));
+      // Loading a new position into a reused board rebuilds bucket accumulators.
+      const reused = new Board(fen);
+      reused.makeMove(reused.legalMoves()[0]!);
+      reused.loadFen("r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1");
+      expect(reused.checkAcc()).toBe(0);
+      const freshLoaded = new Board(reused.fen());
+      freshLoaded.refreshAcc();
+      expect(evaluate(reused)).toBe(evaluate(freshLoaded));
+      // setPosition with a move-history seed also rebuilds the accumulators.
+      const movedFen = "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4";
+      reused.setPosition(movedFen, {
+        initialFen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6"],
+      });
+      expect(reused.fen()).toBe(movedFen);
+      expect(reused.checkAcc()).toBe(0);
+      const freshMoved = new Board(movedFen);
+      freshMoved.refreshAcc();
+      expect(evaluate(reused)).toBe(evaluate(freshMoved));
+      // Random playouts under the bucket model keep both accumulators exact.
+      let walkState = 0x13579bdf;
+      const walkRng = () => {
+        walkState ^= walkState << 13;
+        walkState ^= walkState >>> 17;
+        walkState ^= walkState << 5;
+        return (walkState >>> 0) / 4294967296;
+      };
+      let played = 0;
+      for (const startFen of [fen, "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"]) {
+        const b = new Board(startFen);
+        b.refreshAcc();
+        for (let ply = 0; ply < 45; ply++) {
+          const legal = b.legalMoves();
+          if (!legal.length) break;
+          if (!b.makeMove(legal[Math.floor(walkRng() * legal.length)]!)) break;
+          played++;
+          expect(b.checkAcc()).toBe(0);
+        }
+        while (b.histPly > 0) {
+          b.unmakeMove();
+          expect(b.checkAcc()).toBe(0);
+        }
+        expect(b.fen()).toBe(startFen);
+      }
+      expect(played).toBeGreaterThan(30);
     } finally {
       setNnueEnabled(false);
       expect(installNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 })).toBe(true);
     }
+  });
+
+  it("does not read or write classical cache entries while NNUE is active", () => {
+    const fen = "r2q1rk1/pp1bbppp/2n1pn2/2pp4/3P1B2/2PBPN2/PP1N1PPP/R2Q1RK1 w - - 0 9";
+    const board = new Board(fen);
+    board.refreshAcc();
+    expect(evalCacheHas(board)).toBe(false);
+    setNnueEnabled(true);
+    try {
+      const nnueScore = evaluate(board);
+      expect(evalCacheHas(board)).toBe(false);
+      expect(nnueScore).toBe(evaluate(new Board(fen)));
+    } finally {
+      setNnueEnabled(false);
+    }
+    // With NNUE off the same position uses the classical evaluator and cache.
+    const fresh = evaluateClassicalFresh(board);
+    expect(evaluate(board)).toBe(fresh);
+    expect(evalCacheHas(board)).toBe(true);
+    expect(evaluateClassical(board)).toBe(fresh);
   });
 
   it("falls back to classical evaluation when the model is invalid", () => {

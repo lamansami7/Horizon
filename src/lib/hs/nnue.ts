@@ -166,6 +166,13 @@ export function nnueKingBucket(kingSq: number, perspective: number): number {
   return rankGroup * 3 + fileGroup;
 }
 
+/** True when the active model uses king buckets and a king move from -> to changes its bucket. */
+export function nnueKingBucketChanged(from: number, to: number, perspective: number): boolean {
+  const m = getNnueModel();
+  if (!m || m.buckets <= 1) return false;
+  return nnueKingBucket(from, perspective) !== nnueKingBucket(to, perspective);
+}
+
 /** Weight row index before the hidden layer: bucket * 768 + piece-square feature. */
 export function nnueFeatureIndex(
   perspective: number,

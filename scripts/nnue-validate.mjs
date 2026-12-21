@@ -19,12 +19,13 @@ import {
   getNnueModel,
   installNnueModel,
   nnueActive,
+  nnueKingBucket,
   nnueStatus,
   setNnueEnabled,
 } from "../src/lib/hs/nnue.ts";
 import { NNUE_MODEL_B64, NNUE_MODEL_META } from "../src/lib/hs/nnue_weights.ts";
 import { searchPosition } from "../src/lib/hs/search.ts";
-import { encodeModel, forwardInt, makeRng } from "./nnue-core.mjs";
+import { encodeModel, forwardInt, kingBucket, makeRng } from "./nnue-core.mjs";
 
 function arg(name, def) {
   const i = process.argv.indexOf("--" + name);
@@ -63,6 +64,17 @@ check("bundled model is not the empty placeholder", NNUE_MODEL_B64.length > 0, `
   check("invalid base64 rejected", badB64.model === null, badB64.error);
   const truncated = decodeNnueModel({ meta: NNUE_MODEL_META, b64: b64.slice(0, b64.length - 8) + "====" });
   check("truncated weights rejected", truncated.model === null, truncated.error);
+}
+
+/* 1c. Bucket geometry: runtime and trainer must agree on every square. --- */
+{
+  let geoMismatch = 0;
+  for (let p = 0; p < 2; p++) {
+    for (let sq = 0; sq < 64; sq++) {
+      if (nnueKingBucket(sq, p) !== kingBucket(sq, p)) geoMismatch++;
+    }
+  }
+  check("bucket geometry matches trainer reference on all 128 king squares", geoMismatch === 0, `mismatches=${geoMismatch}`);
 }
 
 /* 2-4. Inference and accumulators ----------------------------------- */
@@ -263,6 +275,52 @@ check("runtime inference equals reference integer inference", mismatch === 0, `c
     while (board.histPly > 0) {
       board.unmakeMove();
       v2maxDiff = Math.max(v2maxDiff, board.checkAcc());
+    }
+    // Random playouts under the version 2 model (castling, promotions, ep):
+    // both accumulators must equal a full refresh and a fresh board's value.
+    {
+      const rng3 = makeRng(2468);
+      let playMoves = 0;
+      let playMaxDiff = 0;
+      let playValueErrors = 0;
+      let playUnmakeErrors = 0;
+      const fenCore = (f) => f.split(" ").slice(0, 3).join(" ");
+      for (const startFen of [
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+      ]) {
+        const board = new Board(startFen);
+        board.refreshAcc();
+        const seen = [];
+        for (let ply = 0; ply < 80; ply++) {
+          const legal = board.legalMoves();
+          if (!legal.length) break;
+          if (!board.makeMove(legal[Math.floor(rng3() * legal.length)])) break;
+          playMoves++;
+          seen.push(board.fen());
+          playMaxDiff = Math.max(playMaxDiff, board.checkAcc());
+          if (ply % 7 === 3) {
+            const fresh = new Board(board.fen());
+            fresh.refreshAcc();
+            if (evaluate(board) !== evaluate(fresh)) playValueErrors++;
+            board.makeNull();
+            board.unmakeNull();
+            playMaxDiff = Math.max(playMaxDiff, board.checkAcc());
+          }
+        }
+        for (let i = seen.length - 1; i >= 0; i--) {
+          board.unmakeMove();
+          playMaxDiff = Math.max(playMaxDiff, board.checkAcc());
+          if (i > 0 && board.fen() !== seen[i - 1]) playUnmakeErrors++;
+        }
+        if (board.histPly !== 0 || fenCore(board.fen()) !== fenCore(new Board(startFen).fen())) playUnmakeErrors++;
+      }
+      check("version 2 random playouts: accumulators and values exact",
+        playMoves > 150 && playMaxDiff === 0 && playValueErrors === 0 && playUnmakeErrors === 0,
+        `moves=${playMoves} maxDiff=${playMaxDiff} valueErrors=${playValueErrors} unmakeErrors=${playUnmakeErrors}`);
+      v2checked += playMoves;
+      if (playMaxDiff !== 0 || playValueErrors !== 0 || playUnmakeErrors !== 0) v2mismatch++;
     }
     const restored = installNnueModel(bundled);
     check("version 2 model: runtime equals reference, accumulators exact",

@@ -1,8 +1,8 @@
 # Horizon Engine Report — Complete Audit and Next-Level Pass (December 21, 2026)
 
 This report covers a complete audit of the Horizon engine and a controlled
-improvement pass. The work is on branch `freebuff/05bf43e05a2bf3d2b46bc13d`
-on top of commit `c97ac31`, in the working tree, not merged into `main`.
+improvement pass. The work is committed on branch `freebuff/05bf43e05a2bf3d2b46bc13d`
+on top of commit `c97ac31`, not merged into `main`.
 
 - **Baseline (round-start engine):** commit `c97ac31`. Snapshot for diffing and
   A/B matches: `.anchors/round4/start/` and `.anchors/hs-baseline` (verified
@@ -28,8 +28,8 @@ on top of commit `c97ac31`, in the working tree, not merged into `main`.
 | 5 | New NNUE model vs previous NNUE model (100 ms/move, 48 games) | **26.5/48 = 55.2%**, 12-29-7 | ±7.2% |
 | 6 | NNUE label error on 17,963 unseen positions (RMSE) | **54.35 cp** (previous model 54.99) | — |
 | 7 | Fixed-depth-8 classical speed vs baseline | **1.26-1.35x** warm, **1.06x** cold | — |
-| 8 | Benchmark (start position, 1.5 s) | **depth 14**, **1.08M nodes/s** | ±5-10% run-to-run |
-| 9 | Typecheck, unit tests, verify, perft, NNUE validation | **pass**, **46/46 tests pass**, **pass**, **pass**, **pass** | — |
+| 8 | Benchmark (start position, 1.5 s; 7 tactic checks) | **depth 13-14**, **1.04-1.08M nodes/s** | ±5-10% run-to-run |
+| 9 | Typecheck, unit tests, verify, perft, NNUE validation | **pass**, **47/47 tests pass**, **pass**, **pass**, **pass** | — |
 
 What the numbers say:
 
@@ -72,7 +72,7 @@ What the numbers say:
 | NNUE training pipeline | `nnue-core.mjs`, `nnue-data.mjs`, `nnue-train.mjs`, `nnue-export.mjs`, `nnue-validate.mjs`. No bucket support; validate script had no v2 test. | Added bucket support (1 or 6 only), deterministic data generation with unique game ids, synthetic v2 validation, fresh holdout comparison. |
 | Inference / accumulator speed | Accumulator save/restore used scalar loops; output layer used two multiplies per hidden unit. | `dst.set`/`subarray` fast path for hidden 128, combined update loops, one multiply per unit. 1.28x faster NNUE at fixed depth with the same weights. |
 | Search | Iterative deepening, aspiration windows, PVS, TT, null-move, reverse futility, razoring, futility/LMP, SEE, LMR, killer/history/countermove, check extension, quiescence. | No search change kept. TT static-eval storage rejected; repetition-loop start change rejected. |
-| Transposition table | 2^21 entries (~27 MB), shared across moves. New Zobrist keys change replacement/ordering slightly; fixed-depth node counts changed by 0-4 nodes in tests. | Unchanged size. Static-eval cache in TT measured no gain and was removed. |
+| Transposition table | 2^21 entries (~27 MB), shared across moves. New Zobrist keys change replacement/ordering slightly; fixed-depth node counts changed by -2 to +57 nodes per position (total 199,297 -> 199,407, +0.06%) with identical best moves/scores/PVs. | Unchanged size. Static-eval cache in TT measured no gain and was removed. |
 | Move ordering / time management | Killer/history/countermove/SEE ordering; `allocateMoveTime` for clock + increment. | No change; tested by existing tests. |
 | Opening knowledge | No book. | No book added: none supplied, independent/legal source needed, no evidence at fixed movetime. |
 | Endgame knowledge | Tapered endgame eval, passed-pawn king proximity, dead-position rule, basic mates found by search. | No tablebases: large dependency, not practical for the browser build; no measured need shown. |
@@ -88,7 +88,8 @@ What the numbers say:
   - New `makeRng`: counter plus murmur3-style non-linear mixer. Keys for the
     collision pair now differ; 0 false collisions over deterministic random
     playouts; fixed-depth best moves/scores/PVs identical to baseline on the
-    8 benchmark positions.
+    8 benchmark positions (node counts differ slightly from TT replacement;
+    see section 7).
   - Cached insufficient-material result (`private insufficient`, undo array
     `undoInsufficient`, invalidated on capture/promotion, reset in
     `loadFen`).
@@ -110,7 +111,11 @@ What the numbers say:
     must equal 6); expected byte count = `buckets * 768 * hidden + hidden`.
   - Faster `nnueSaveAcc` (`dst.set`), `nnueRestoreAcc` (typed-array subarray
     copy for hidden 128), combined accumulator updates, and output loop
-    `out += w2[j] * (a - b)`.
+    `out += w2[j] * (a - b)`. `nnueKingBucketChanged(from, to, perspective)`
+    encapsulates the bucket-change rule; `board.ts` no longer reads model
+    bucket fields directly. `nnueKingBucketChanged(from, to, perspective)`
+    encapsulates the bucket-change rule; `board.ts` no longer reads model
+    bucket fields directly.
 - `nnue_weights.ts`
   - New bundled model `hs-nnue-v3-distill-h128` (version 1, hidden 128,
     checksum 402487196, 98,432 int8 weights, 131,244 base64 bytes). Generated
@@ -127,18 +132,25 @@ What the numbers say:
 - `nnue-export.mjs`: bucket-aware export and integer re-validation.
 - `nnue-validate.mjs`: default val path `.anchors/nnue-v3/run-b1-h128/val.jsonl`;
   new synthetic version 2 test (decode, wrong bucket count rejected, king
-  walk across bucket borders, runtime equals reference, accumulators exact);
-  speed and agreement checks use the model's buckets.
+  walk across bucket borders, runtime equals reference, accumulators exact,
+  202 random-playout moves under the version 2 model); a cross-check that
+  runtime and trainer bucket geometry agree on all 128 king-square/perspective
+  pairs; speed and agreement checks use the model's buckets.
+- `benchmark-engine.mjs`: added a fixed tactical suite (back-rank mate,
+  Scholar's mate, queen mate on f7, promote to win, win the hanging rook) next
+  to the existing mate-in-one, hanging-queen and opening-search checks.
 
 **Tests and verification:**
 
 - `hs.test.ts`: NNUE tests updated for version/buckets; new tests:
   "keeps king-bucket accumulators exact when a king crosses a bucket
   boundary" (synthetic 6-bucket, hidden-8 model, king walk, castling,
-  unmake, wrong bucket count rejection), "uses independent 64-bit Zobrist
-  keys", "returns exact classical scores from the evaluation cache", "keeps
-  the cached insufficient-material result correct through captures and
-  unmake". 46 tests total (was 42).
+  loadFen, setPosition, random playouts, unmake, wrong bucket count
+  rejection), "uses independent 64-bit Zobrist keys", "returns exact
+  classical scores from the evaluation cache", "keeps the cached
+  insufficient-material result correct through captures and unmake", "does
+  not read or write classical cache entries while NNUE is active". 47 tests
+  total (was 42).
 - `scripts/perft.mjs` (new, committed): standard perft suite up to depth 4,
   startpos and position 3 to depth 5 with `PERFT_DEEP=1`, make/unmake
   restore checks.
@@ -152,7 +164,7 @@ What the numbers say:
 
 **Training data.** Four distillation files, 320 games each (seeds 1-4, game
 ids 0-319, 320-639, 640-959, 960-1279; depth 4; labels = classical
-evaluation after the position is played), generated in 46-47 s per file.
+evaluation after the position is played), each file took 46-67 s (the first two about 67 s, the last two 46-47 s).
 Raw 109,994 samples, 0 bad, 0 outliers; exact-FEN dedupe removed 8,217;
 kept 101,777 samples in 1,197 games; game-level split: 91,292 train / 10,485
 validation from 120 held-out games.
@@ -204,14 +216,17 @@ the new Zobrist keys change TT ordering.
   mismatches); accumulators match a full refresh over 210 played positions
   including null moves and unmake (maxDiff 0); antisymmetry 507 tested, 0
   violations; invalid model falls back to classical; bundled model restored;
+- bucket geometry matches the trainer reference on all 128 king-square/
+  perspective pairs;
 - synthetic version 2 model (6 buckets, hidden 8): decodes, wrong bucket
   count rejected, runtime equals reference and accumulators stay exact over
-  19 positions including a king walk across bucket borders (0 mismatches, 0
-  drift);
+  221 checks including a king walk across bucket borders and 202
+  random-playout moves (0 mismatches, 0 drift, 0 value/unmake errors);
 - agreement with classical on 500 validation positions: RMSE 60.04, MAE
   45.66, bias -5.48, max 207 cp;
-- fixed-depth-9 speed: classical 184,996 nodes in 203 ms (909,292 nps); NNUE
-  197,078 nodes in 419 ms (469,842 nps), about 0.52x classical.
+- fixed-depth-9 speed in final validation runs: classical 852k-963k nps,
+  NNUE 445k-475k nps (about 0.52-0.55x; VM load varies between runs). The
+  saved log run measured 852,053 vs 445,457 nps (0.52x).
 
 **Play matches (100 ms/move, 48 games, 2 shards, same engine on both sides):**
 
@@ -249,7 +264,9 @@ default.
 
 ### 6.1 This build vs `c97ac31` (A/B)
 
-Setup: `scripts/ab-arena.mjs`, 100 ms/move, no depth cap (64), max 160 plies,
+Setup: `scripts/ab-arena.mjs`, 100 ms/move budget (the search checks its
+deadline every 512 nodes, so actual move times stay within a few ms of the
+budget), no depth cap (64), max 160 plies,
 both colours, 12 fixed openings (4 games per opening), 96 games (48 per
 shard), baseline `.anchors/hs-baseline` = `c97ac31`, shared TT, repetition
 seeded from the game. The second shard repeats the first shard's 24
@@ -269,7 +286,7 @@ same 100 ms, which matches the measured speed gain. Files:
 
 ### 6.2 This build vs Stockfish 19, strength dial 2900
 
-Setup: `scripts/sf-arena.mjs`, `SF_ELO=2900`, 250 ms/move, Horizon depth cap
+Setup: `scripts/sf-arena.mjs`, `SF_ELO=2900`, 250 ms/move budget, Horizon depth cap
 12 (script default), max 120 plies, Stockfish Threads = 1, Hash = 16 MB,
 48 games (2 shards), same 12 openings.
 
@@ -323,8 +340,9 @@ the default.
   8 positions, 7 paired interleaved rounds, current vs `c97ac31`): baseline
   median 191 ms, min 173 ms; new median 142 ms, min 137 ms; speedup 1.35x
   median, 1.26x minimum. Best move, score and PV identical on 8/8 positions;
-  node counts identical on 7/8 (one position 46,224 vs 46,228 nodes, from the
-  new Zobrist keys changing TT replacement). An earlier run under VM load
+  node counts differed slightly on 6/8 (-2 to +57 nodes per position; total
+  199,297 vs 199,407, +0.06%) because the new Zobrist keys change TT
+  replacement. An earlier run under VM load
   measured 168 -> 144 ms (1.17x median, 1.18x minimum). The cache is warm
   across repeated searches over the same positions here, so this is an upper
   bound for repeated-position workloads.
@@ -337,10 +355,13 @@ the default.
   measure and agrees with the cold benchmark.
 - **NNUE runtime:** same weights, depth 8, 4 positions, 7 paired rounds:
   median 619 -> 483 ms (1.28x), minimum 592 -> 456 ms (1.30x).
-- **Benchmark** (`bun run benchmark`, quiet VM): mate in one and hanging
-  queen pass; opening search (start position, 1.5 s, MultiPV 3) reaches
-  **depth 14**, 1,581,056 nodes at 1,471 ms, **1,075,197 nodes/s**; lines
-  `g1f3, b1c3, e2e3`. Previous round on a noisy VM: depth 13, ~695k nodes/s.
+- **Benchmark** (`bun run benchmark`, quiet VM): all seven tactic checks pass
+  (mate in one, hanging queen, back-rank mate, Scholar's mate, queen mate on
+  f7, promote to win, win the hanging rook). Opening search (start position,
+  1.5 s, MultiPV 3) reached **depth 13-14** in two runs: 1,525,248 nodes at
+  1,470 ms (1,037,326 nodes/s, depth 13, lines `g1f3, b1c3, d2d4`) and
+  1,581,056 nodes at 1,471 ms (1,075,197 nodes/s, depth 14, lines
+  `g1f3, b1c3, e2e3`). Previous round on a noisy VM: depth 13, ~695k nodes/s.
 - **Memory:** TT 2^21 entries (~27 MB) unchanged; evaluation cache adds
   3 MiB (2^18 entries: two Int32 keys, one Int32 score); search scratch
   ~0.4 MB; no new dependencies. NNUE model file is unchanged in size
@@ -351,20 +372,21 @@ the default.
 | Check | Result | Detail |
 | ----- | ------ | ------ |
 | `bun run typecheck` | **pass** | `tsc --noEmit`, no errors |
-| `bun run test` | **pass** | 1 file, **46/46 tests** (was 42), ~0.85 s |
-| `bun run benchmark` | **pass** | tactics pass; depth 14, 1.08M nps at 1.5 s |
+| `bun run test` | **pass** | 1 file, **47/47 tests** (was 42), ~0.87 s |
+| `bun run benchmark` | **pass** | 7 tactic checks pass; opening search depth 13-14, 1.04-1.08M nps at 1.5 s |
 | `bun run perft` (`PERFT_DEEP=1`) | **pass** | 30 PASS, 0 FAIL; 6,723 make/unmake restore checks, 0 errors; 2.7 s |
 | `bun run verify` | **pass** | 300 games / 20,772 positions: 0 move mismatches vs chess.js, 0 hash errors, 0 symmetry errors, 0 unmake errors; NNUE pass: 80 games / 4,738 positions, 0 accumulator/unmake/value errors |
 | `.anchors/pv-random.mjs` (dev probe) | **pass** | 720 searches, 3,294 PV moves, 0 illegal |
-| `bun scripts/nnue-validate.mjs` | **pass** | all checks pass, including synthetic 6-bucket v2 test; depth-9 speed 909,292 nps classical vs 469,842 nps NNUE |
+| `bun scripts/nnue-validate.mjs` | **pass** | all checks pass, including bucket geometry on 128 squares and synthetic 6-bucket v2 test with 202 random-playout moves; depth-9 speed 852k-963k nps classical vs 445k-475k nps NNUE (0.52-0.55x) |
 
-The new unit tests directly cover the four kept engine changes: Zobrist key
+The new unit tests directly cover the kept engine changes: Zobrist key
 independence and the old collision pair; exact cache vs fresh evaluation and
 through unmake; insufficient-material cache invalidation on capture and
-unmake; king-bucket NNUE accumulator rebuild across bucket borders and
-castling with a synthetic version 2 model. The old NNUE runtime was checked
-against the new runtime with identical weights: 0 evaluation differences over
-300 validation FENs.
+unmake; NNUE/classical cache isolation; king-bucket NNUE accumulator rebuild
+across bucket borders and castling with a synthetic version 2 model,
+including loadFen, setPosition and random playouts. The old NNUE runtime was
+checked against the new runtime with identical weights: 0 evaluation
+differences over 300 validation FENs.
 
 ## 9. Limitations and honest notes
 
@@ -444,14 +466,14 @@ Score uncertainty is one standard error: `sqrt(p * (1 - p) / n)` with
 
 ## 11. Changes for review
 
-Uncommitted working-tree changes on top of `c97ac31` (branch
+Committed changes on top of `c97ac31` (branch
 `freebuff/05bf43e05a2bf3d2b46bc13d`; not merged into `main`):
 
 - Modified: `src/lib/hs/board.ts`, `src/lib/hs/eval.ts`, `src/lib/hs/nnue.ts`,
   `src/lib/hs/nnue_weights.ts`, `src/lib/hs/hs.test.ts`,
   `scripts/nnue-core.mjs`, `scripts/nnue-train.mjs`, `scripts/nnue-export.mjs`,
-  `scripts/nnue-validate.mjs`, `package.json`, `README.md`, `AGENTS.md`,
-  `REPORT.md`.
+  `scripts/nnue-validate.mjs`, `scripts/benchmark-engine.mjs`, `package.json`,
+  `README.md`, `AGENTS.md`, `REPORT.md`.
 - New: `scripts/verify.mjs`, `scripts/perft.mjs`.
 - Untouched: `src/lib/hs/search.ts`, `src/lib/hs/tables.ts`,
   `src/lib/hs/time.ts`, `src/lib/hs/worker.ts`, `src/lib/engine.ts`.

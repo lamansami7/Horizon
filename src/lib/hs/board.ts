@@ -17,7 +17,7 @@ import {
   getNnueModel,
   nnueActive,
   nnueGeneration,
-  nnueKingBucket,
+  nnueKingBucketChanged,
   nnueRestoreAcc,
   nnueSaveAcc,
 } from "./nnue";
@@ -995,11 +995,8 @@ export class Board {
       }
       // With king buckets, the moving side's own perspective uses its king's
       // bucket; if the king entered another bucket, rebuild that accumulator.
-      if (nnueActive()) {
-        const m = getNnueModel();
-        if (m && m.buckets > 1 && nnueKingBucket(from, us) !== nnueKingBucket(to, us)) {
-          this.refreshPerspective(us);
-        }
+      if (nnueActive() && nnueKingBucketChanged(from, to, us)) {
+        this.refreshPerspective(us);
       }
     }
     if (type === ROOK) {

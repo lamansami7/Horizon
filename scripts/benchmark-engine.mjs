@@ -28,6 +28,23 @@ function check(name, pass, detail) {
   check("wins hanging queen", result.bestMove === "d2d5", `best=${result.bestMove}`);
 }
 
+// Fixed tactical suite: mates, a promotion and winning a hanging rook.
+const TACTICS = [
+  { name: "back-rank mate in one", fen: "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", best: "d1d8", mate: 1, win: false },
+  { name: "Scholar's mate in one", fen: "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR w KQkq - 4 4", best: "f3f7", mate: 1, win: false },
+  { name: "queen mate on f7", fen: "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4", best: "h5f7", mate: 1, win: false },
+  { name: "promote to win", fen: "8/P6k/8/8/8/8/7K/8 w - - 0 1", best: "a7a8q", mate: null, win: true },
+  { name: "win the hanging rook", fen: "4k3/8/8/8/8/8/4r3/3QK3 w - - 0 1", best: ["e1e2", "d1e2"], mate: null, win: true },
+];
+for (const t of TACTICS) {
+  const result = searchPosition(t.fen, { movetime: 1000, depth: 8, multipv: 1 });
+  const top = result.candidates[0];
+  const bestOk = Array.isArray(t.best) ? t.best.includes(result.bestMove) : result.bestMove === t.best;
+  const mateOk = t.mate === null ? true : top?.mate === t.mate;
+  const winOk = !t.win || (top?.scoreCp ?? 0) > 300;
+  check(`tactic: ${t.name}`, bestOk && mateOk && winOk, `${result.bestMove} ${result.scoreText} mate=${top?.mate ?? null}`);
+}
+
 // Opening search: legal, ordered MultiPV lines, real depth and speed.
 {
   const started = Date.now();
