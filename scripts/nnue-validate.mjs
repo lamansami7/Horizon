@@ -98,14 +98,15 @@ check(
 /* 1c. Bucket geometry: runtime and trainer must agree on every square. --- */
 {
   let geoMismatch = 0;
-  for (const b of [6, 16, 64]) {
+  for (const b of [1, 6, 16, 64]) {
     for (let p = 0; p < 2; p++) {
       for (let sq = 0; sq < 64; sq++) {
         if (nnueKingBucket(sq, p, b) !== kingBucket(sq, p, b)) geoMismatch++;
+        if (b === 1 && nnueKingBucket(sq, p, b) !== 0) geoMismatch++;
       }
     }
   }
-  check("bucket geometry matches trainer reference for 6, 16 and 64 buckets (384 king-square cases)", geoMismatch === 0, `mismatches=${geoMismatch}`);
+  check("bucket geometry matches trainer reference for 1, 6, 16 and 64 buckets (512 king-square cases)", geoMismatch === 0, `mismatches=${geoMismatch}`);
 }
 
 /* 2-4. Inference and accumulators ----------------------------------- */

@@ -17,6 +17,7 @@ import {
   nnueCacheHas,
   nnueChecksum,
   nnueEvaluate,
+  nnueKingBucket,
   nnueStatus,
   setNnueBlend,
   setNnueEnabled,
@@ -557,6 +558,10 @@ describe("Horizon NNUE subsystem", () => {
     try {
       expect(getNnueModel()!.version).toBe(3);
       expect(getNnueModel()!.buckets).toBe(16);
+      // One-bucket models map every king square to bucket 0 on both perspectives.
+      expect(nnueKingBucket(0, 0, 1)).toBe(0);
+      expect(nnueKingBucket(63, 1, 1)).toBe(0);
+      expect(nnueKingBucket(60, 0, 64)).toBe(60);
       const board = new Board("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
       board.refreshAcc();
       expect(board.checkAcc()).toBe(0);

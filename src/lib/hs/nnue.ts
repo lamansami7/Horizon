@@ -197,6 +197,7 @@ export function nnueFeature(perspective: number, piece: number, sq: number): num
  * 64 buckets = the exact king square from the perspective's side.
  */
 export function nnueKingBucket(kingSq: number, perspective: number, buckets: number = NNUE_BUCKET_COUNT): number {
+  if (buckets <= 1) return 0;
   const rel = perspective === 0 ? kingSq : kingSq ^ 56;
   if (buckets === 64) return rel;
   const file = rel & 7;
@@ -231,7 +232,8 @@ let modelError = "";
 let modelLoaded = false;
 let enabled = false;
 // Blend weight of NNUE versus classical evaluation when NNUE is active:
-// 1 = pure NNUE (default), 0 = pure classical, between = linear mix.
+// 1 = pure NNUE, 0 = pure classical, between = linear mix. Installing a model
+// sets this from the model metadata (default 1 for models without "blend").
 let blendWeight = 1;
 // Cached result of `enabled && model !== null` so hot paths can test one flag.
 let active = false;

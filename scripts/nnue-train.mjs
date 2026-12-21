@@ -73,6 +73,7 @@ const balancedWeight = Number(arg("balanced-weight", 0)); // D in cp: sample wei
 const selectMetric = String(arg("select", "rmse")); // rmse | weighted
 const residualScale = Number(arg("residual-scale", 0)); // > 0: labels are corrections over classical, added with this scale
 const blend = Number(arg("blend", 0)); // > 0: recommended blend recorded in model metadata
+const valCap = Number(arg("val-cap", 0)); // 0 = evaluate the full validation split
 
 if (!(hidden >= 8 && hidden <= 128)) throw new Error("hidden must be 8..128");
 mkdirSync(outDir, { recursive: true });
@@ -302,6 +303,7 @@ const config = {
   selectMetric,
   residualScale,
   blend,
+  valCap,
 };
 writeFileSync(join(outDir, "config.json"), JSON.stringify(config, null, 2));
 writeFileSync(join(outDir, "dataset.json"), JSON.stringify(datasetStats, null, 2));
@@ -390,7 +392,7 @@ function evaluateSplit(ds, useInt, w1q, w2q) {
     { sq: 0, abs: 0, n: 0 },
     { sq: 0, abs: 0, n: 0 },
   ];
-  const n = Math.min(ds.n, 20000); // cap validation cost on big sets
+  const n = valCap > 0 ? Math.min(ds.n, valCap) : ds.n; // full validation split by default
   for (let i = 0; i < n; i++) {
     let pred;
     if (useInt) {

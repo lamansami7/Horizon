@@ -45,6 +45,7 @@ export function featureIndex(perspective, piece, sq, bucket = 0) {
  *   64 buckets: exact king square from the perspective's side
  */
 export function kingBucket(kingSq, perspective, buckets = NNUE_BUCKET_COUNT) {
+  if (buckets <= 1) return 0;
   const rel = perspective === 0 ? kingSq : kingSq ^ 56;
   if (buckets === 64) return rel;
   const file = rel & 7;
