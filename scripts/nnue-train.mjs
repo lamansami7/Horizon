@@ -24,8 +24,6 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path";
 import {
   NNUE_INPUTS,
-  NNUE_QA,
-  NNUE_QB,
   canonicalModelName,
   clampAct,
   encodeModel,

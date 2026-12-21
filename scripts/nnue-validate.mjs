@@ -324,21 +324,21 @@ check("runtime inference equals reference integer inference", mismatch === 0, `c
 /* 6b. Float versus quantized inference ------------------------------- */
 {
   // Synthetic quantization accuracy check.
-  const hs = 8;
+  const hidden = 8;
   const rng = makeRng(777);
-  const w1f = new Float32Array(NNUE_INPUTS * 6 * hs);
-  const w2f = new Float32Array(hs);
+  const w1f = new Float32Array(NNUE_INPUTS * 6 * hidden);
+  const w2f = new Float32Array(hidden);
   for (let i = 0; i < w1f.length; i++) w1f[i] = (rng() * 2 - 1) * 0.4;
-  for (let j = 0; j < hs; j++) w2f[j] = (rng() * 2 - 1) * 40;
-  const q = quantize(w1f, w2f, hs);
+  for (let j = 0; j < hidden; j++) w2f[j] = (rng() * 2 - 1) * 40;
+  const q = quantize(w1f, w2f, hidden);
   let sumAbs = 0;
   let nQ = 0;
   for (const fen of specialFens) {
     for (const side of [undefined, true, false]) {
       const parts = fen.split(/\s+/);
       const f = side === undefined ? fen : parts.map((p, i) => (i === 1 ? (side ? "w" : "b") : p)).join(" ");
-      const a = forwardFloat(f, undefined, w1f, w2f, hs, 6);
-      const b = forwardInt(f, undefined, q.w1q, q.w2q, hs, 6);
+      const a = forwardFloat(f, undefined, w1f, w2f, hidden, 6);
+      const b = forwardInt(f, undefined, q.w1q, q.w2q, hidden, 6);
       sumAbs += Math.abs(a - b);
       nQ++;
     }
