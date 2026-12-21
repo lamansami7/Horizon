@@ -1,4 +1,4 @@
-// Dev-only A/B match: current HS Engine vs a saved baseline copy.
+// Dev-only A/B match: current Horizon vs a saved baseline copy.
 // Paired openings, both colours, equal time per move.
 // Save the baseline first:  bash scripts/snapshot-baseline.sh
 //   TIME_MS=100 GAMES=48 SHARD=0 SHARDS=4 \

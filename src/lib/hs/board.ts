@@ -1,4 +1,4 @@
-// HS Engine board representation and legal move generator.
+// Horizon board representation and legal move generator.
 //
 // A compact bitboard board written from scratch for this project. Each 64-bit
 // bitboard is held as two 32-bit words (squares 0..31 in `lo`, 32..63 in `hi`)
@@ -10,6 +10,15 @@
 // Squares: 0 = a1, 7 = h1, 56 = a8, 63 = h8.
 
 import { EG_TABLE, MG_TABLE, PHASE_W } from "./tables";
+import {
+  NNUE_MAX_H,
+  addPieceToAcc,
+  getNnueModel,
+  nnueActive,
+  nnueGeneration,
+  nnueRestoreAcc,
+  nnueSaveAcc,
+} from "./nnue";
 
 export const WHITE = 0;
 export const BLACK = 1;
@@ -194,6 +203,13 @@ export class Board {
   tmpLo = 0;
   tmpHi = 0;
 
+  /** NNUE accumulators: [0] = white perspective, [1] = black perspective. */
+  readonly acc = new Int16Array(2 * NNUE_MAX_H);
+  /** Generation of the active NNUE model the accumulators were built for (-1 = stale). */
+  accGen = -1;
+  private undoAcc: Int16Array | null = null;
+  private undoAccGen: Int32Array | null = null;
+
   /** Number of moves/positions loaded and played so far. */
   histPly = 0;
   readonly repLo = new Int32Array(MAX_HISTORY);
@@ -232,6 +248,7 @@ export class Board {
     this.mgPsq = 0;
     this.egPsq = 0;
     this.phase = 0;
+    this.acc.fill(0);
     const parts = fen.trim().split(/\s+/);
     const ranks = (parts[0] ?? "").split("/");
     if (ranks.length !== 8) throw new Error("Invalid FEN");
@@ -271,6 +288,8 @@ export class Board {
     this.repLo[0] = this.hashLo;
     this.repHi[0] = this.hashHi;
     this.nullDepth = 0;
+    // placePiece filled the accumulators from zero while NNUE was active.
+    this.accGen = nnueActive() ? nnueGeneration() : -1;
   }
 
   /** Toggle a piece on a square in every bitboard. */
@@ -292,6 +311,7 @@ export class Board {
     this.mgPsq += MG_TABLE[piece]![sq]!;
     this.egPsq += EG_TABLE[piece]![sq]!;
     this.phase += PHASE_W[piece & 7]!;
+    if (nnueActive()) addPieceToAcc(this.acc, piece, sq, 1);
   }
 
   /** Remove a piece from a square (bitboards and incremental totals). */
@@ -300,6 +320,37 @@ export class Board {
     this.mgPsq -= MG_TABLE[piece]![sq]!;
     this.egPsq -= EG_TABLE[piece]![sq]!;
     this.phase -= PHASE_W[piece & 7]!;
+    if (nnueActive()) addPieceToAcc(this.acc, piece, sq, -1);
+  }
+
+  /** Recompute NNUE accumulators from scratch. */
+  refreshAcc(): void {
+    this.acc.fill(0);
+    for (let sq = 0; sq < 64; sq++) {
+      const p = this.board[sq]!;
+      if (p) addPieceToAcc(this.acc, p, sq, 1);
+    }
+    this.accGen = nnueActive() ? nnueGeneration() : -1;
+  }
+
+  /** Max absolute difference between incremental and recomputed accumulators (0 = consistent). */
+  checkAcc(): number {
+    const m = getNnueModel();
+    if (!m) return 0;
+    const fresh = new Int16Array(2 * NNUE_MAX_H);
+    for (let sq = 0; sq < 64; sq++) {
+      const p = this.board[sq]!;
+      if (p) addPieceToAcc(fresh, p, sq, 1);
+    }
+    let diff = 0;
+    for (let p = 0; p < 2; p++) {
+      const off = p * NNUE_MAX_H;
+      for (let j = 0; j < m.hidden; j++) {
+        const d = Math.abs(this.acc[off + j]! - fresh[off + j]!);
+        if (d > diff) diff = d;
+      }
+    }
+    return diff;
   }
 
   /** Load the current position and seed repetition history from the game. */
@@ -386,23 +437,6 @@ export class Board {
     } ${this.halfmove} ${this.fullmove}`;
   }
 
-  private rayHits(sq: number, d: number, tgtLo: number, tgtHi: number): boolean {
-    const idx = (d << 6) | sq;
-    let rL = RAY_LO[idx]!;
-    let rH = RAY_HI[idx]!;
-    const bl = rL & this.allLo;
-    const bh = rH & this.allHi;
-    if ((bl | bh) !== 0) {
-      let bsq: number;
-      if (d < 4) bsq = bl !== 0 ? 31 - Math.clz32(bl & -bl) : 63 - Math.clz32(bh & -bh);
-      else bsq = bh !== 0 ? 63 - Math.clz32(bh) : 31 - Math.clz32(bl);
-      const bi = (d << 6) | bsq;
-      rL ^= RAY_LO[bi]!;
-      rH ^= RAY_HI[bi]!;
-    }
-    return ((rL & tgtLo) | (rH & tgtHi)) !== 0;
-  }
-
   /** True when `sq` is attacked by any piece of color `by`. */
   isSquareAttacked(sq: number, by: number): boolean {
     const bLo = this.bbLo;
@@ -418,26 +452,14 @@ export class Board {
     const diagLo = bLo[pieceOf(by, BISHOP)]! | bLo[queen]!;
     const diagHi = bHi[pieceOf(by, BISHOP)]! | bHi[queen]!;
     if ((diagLo | diagHi) !== 0) {
-      if (
-        this.rayHits(sq, 2, diagLo, diagHi) ||
-        this.rayHits(sq, 3, diagLo, diagHi) ||
-        this.rayHits(sq, 6, diagLo, diagHi) ||
-        this.rayHits(sq, 7, diagLo, diagHi)
-      ) {
-        return true;
-      }
+      this.bishopAttacks(sq);
+      if (((this.tmpLo & diagLo) | (this.tmpHi & diagHi)) !== 0) return true;
     }
     const strLo = bLo[pieceOf(by, ROOK)]! | bLo[queen]!;
     const strHi = bHi[pieceOf(by, ROOK)]! | bHi[queen]!;
     if ((strLo | strHi) !== 0) {
-      if (
-        this.rayHits(sq, 0, strLo, strHi) ||
-        this.rayHits(sq, 1, strLo, strHi) ||
-        this.rayHits(sq, 4, strLo, strHi) ||
-        this.rayHits(sq, 5, strLo, strHi)
-      ) {
-        return true;
-      }
+      this.rookAttacks(sq);
+      if (((this.tmpLo & strLo) | (this.tmpHi & strHi)) !== 0) return true;
     }
     return false;
   }
@@ -845,6 +867,15 @@ export class Board {
     if (!piece) return false;
     const type = typeOf(piece);
     const undoIndex = this.histPly;
+    if (nnueActive()) {
+      if (this.accGen !== nnueGeneration()) this.refreshAcc();
+      if (!this.undoAcc) {
+        this.undoAcc = new Int16Array(MAX_HISTORY * 2 * NNUE_MAX_H);
+        this.undoAccGen = new Int32Array(MAX_HISTORY);
+      }
+      nnueSaveAcc(this.acc, this.undoAcc, undoIndex);
+      this.undoAccGen![undoIndex] = this.accGen;
+    }
     const oldCastling = this.castling;
     const oldEp = this.ep;
     const oldHashLo = this.hashLo;
@@ -963,6 +994,10 @@ export class Board {
   unmakeMove(): void {
     if (this.histPly <= 0) return;
     const undoIndex = this.histPly - 1;
+    if (nnueActive() && this.undoAcc && this.undoAccGen) {
+      nnueRestoreAcc(this.acc, this.undoAcc, undoIndex);
+      this.accGen = this.undoAccGen[undoIndex]!;
+    }
     const move = this.undoMove[undoIndex]!;
     const from = moveFrom(move);
     const to = moveTo(move);

@@ -1,4 +1,4 @@
-// HS Engine search: iterative deepening alpha-beta with aspiration windows,
+// Horizon search: iterative deepening alpha-beta with aspiration windows,
 // principal variation search, quiescence, a shared transposition table,
 // null-move pruning, late move reductions, static exchange evaluation and
 // MultiPV.
@@ -40,6 +40,7 @@ import {
   type HistorySeed,
 } from "./board";
 import { evaluate as evaluate } from "./eval";
+import { nnueActive, setNnueEnabled } from "./nnue";
 
 const INF = 32000;
 const MATE = 30000;
@@ -53,6 +54,8 @@ export type HsAnalyzeOptions = {
   multipv?: number;
   position?: HistorySeed;
   fresh?: boolean;
+  /** Enable neural evaluation for this and later searches (classical stays the default). */
+  nnue?: boolean;
 };
 
 export type SearchInfo = (result: EngineResult) => void;
@@ -321,6 +324,18 @@ function isLosingCapture(board: Board, move: number): boolean {
   return seeCapture(board, move) < 0;
 }
 
+/** Same test as isLosingCapture, but promotions still get a full SEE check
+ * (used by quiescence, where the attacker/victim shortcut is also exact). */
+function isLosingCaptureQ(board: Board, move: number): boolean {
+  const flags = moveFlags(move);
+  if (!(flags & FLAG_PROMO)) {
+    const victimType = flags & FLAG_EP ? PAWN : typeOf(board.board[moveTo(move)]!);
+    const attackerType = typeOf(board.board[moveFrom(move)]!);
+    if (SEE_VALUE[attackerType]! <= SEE_VALUE[victimType]!) return false;
+  }
+  return seeCapture(board, move) < 0;
+}
+
 /* -------------------------------------------------------------------------- */
 /*                              Search engine                                 */
 /* -------------------------------------------------------------------------- */
@@ -397,6 +412,7 @@ export class HsSearch {
       this.board.setPosition(this.rootFen, position);
       this.sideToMove = this.board.side;
     }
+    if (nnueActive()) this.board.refreshAcc();
   }
 
   analyze(options: HsAnalyzeOptions, onInfo?: SearchInfo): EngineResult {
@@ -414,6 +430,8 @@ export class HsSearch {
     this.counter.fill(0);
     this.moveStack.fill(0);
     this.evalStack.fill(0);
+    // Static evaluation of the root, used by the improving heuristic at ply 2.
+    this.evalStack[0] = evaluate(this.board);
     if (options.fresh) this.tt.clear();
     else this.tt.nextGeneration();
 
@@ -791,6 +809,8 @@ export class HsSearch {
     ) {
       const extra = Math.max(0, Math.min(3, Math.floor((staticEval - beta) / 200)));
       const reduction = Math.min(depth - 2, 3 + (depth >> 2) + extra);
+      // The child must not see the move from the parent line as its "previous move".
+      this.moveStack[ply] = 0;
       board.makeNull();
       const score = -this.negamax(depth - 1 - reduction, -beta, -beta + 1, ply + 1, false);
       board.unmakeNull();
@@ -962,7 +982,7 @@ export class HsSearch {
           const victim = flags & FLAG_EP ? PAWN : typeOf(board.board[moveTo(move)]!);
           if (bestScore + PIECE_VALUE[victim]! + 160 < alpha) continue;
         }
-        if (seeCapture(board, move) < 0) continue;
+        if (isLosingCaptureQ(board, move)) continue;
       }
       if (!board.makeMove(move)) continue;
       legal++;
@@ -994,6 +1014,7 @@ export function searchPosition(
   options: HsAnalyzeOptions,
   onInfo?: SearchInfo,
 ): EngineResult {
+  if (options.nnue !== undefined) setNnueEnabled(options.nnue);
   const search = new HsSearch(fen, options.position);
   return search.analyze(options, onInfo);
 }

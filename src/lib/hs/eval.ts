@@ -1,4 +1,4 @@
-// Evaluation for HS Engine.
+// Evaluation for Horizon.
 //
 // Tapered evaluation built on the incremental material + piece-square totals
 // that the board keeps up to date on every move. On top of that this module
@@ -9,6 +9,7 @@
 // Scores are centipawns. Internally `mg` and `eg` are white minus black; the
 // result is returned from the side-to-move perspective.
 
+import { nnueActive, nnueEvaluate } from "./nnue";
 import {
   BISHOP,
   BLACK,
@@ -73,11 +74,12 @@ const SHIELD2_W_HI = new Int32Array(64);
 const SHIELD2_B_LO = new Int32Array(64);
 const SHIELD2_B_HI = new Int32Array(64);
 const SHIELD_FILES = new Int32Array(64);
-// King zone: the king square and its neighbours.
-const KING_ZONE_LO = new Int32Array(64);
-const KING_ZONE_HI = new Int32Array(64);
+// King zone: the king square and its eight neighbours (exported for tests).
+export const KING_ZONE_LO = new Int32Array(64);
+export const KING_ZONE_HI = new Int32Array(64);
 
-const KING_DX = [0, 1, 1, 1, 0, -1, -1, -1, 0] as const;
+// Offsets for the nine king-zone squares: centre, E, NE, N, NW, W, SW, S, SE.
+const KING_DX = [0, 1, 1, 0, -1, -1, -1, 0, 1] as const;
 const KING_DY = [0, 0, 1, 1, 1, 0, -1, -1, -1] as const;
 
 for (let sq = 0; sq < 64; sq++) {
@@ -162,7 +164,7 @@ function popcnt(x: number): number {
 }
 
 function pop2(lo: number, hi: number): number {
-  return popcnt(lo) + popcnt(hi);
+  return POP16[lo & 0xffff]! + POP16[(lo >>> 16) & 0xffff]! + POP16[hi & 0xffff]! + POP16[(hi >>> 16) & 0xffff]!;
 }
 
 function kingDanger(units: number): number {
@@ -172,7 +174,16 @@ function kingDanger(units: number): number {
   return d;
 }
 
+/** Evaluation used by search: NNUE when enabled with a valid model, classical otherwise. */
 export function evaluate(board: Board): number {
+  if (nnueActive()) {
+    const score = nnueEvaluate(board);
+    if (score !== null) return score;
+  }
+  return evaluateClassical(board);
+}
+
+export function evaluateClassical(board: Board): number {
   const bbLo = board.bbLo;
   const bbHi = board.bbHi;
   let mg = board.mgPsq;
@@ -520,8 +531,9 @@ export function evaluate(board: Board): number {
       );
       mg -= 9 * c1 + 5 * c2 - 8 * (files - near);
     }
-    mg += kingDanger(attB);
-    mg -= kingDanger(attW);
+    // attW is White's attack on Black's king, attB is Black's attack on White's king.
+    mg += kingDanger(attW);
+    mg -= kingDanger(attB);
   }
 
   // Side to move gets a small initiative bonus.

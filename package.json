@@ -1,9 +1,9 @@
 {
-  "name": "hs-engine",
+  "name": "horizon",
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "description": "HS Engine: an original chess engine written from scratch. The goal is to beat full-strength Stockfish.",
+  "description": "Horizon: an independent chess program written from scratch in TypeScript, built to pursue strong chess performance through efficient search, evaluation, and continuous testing.",
   "scripts": {
     "test": "vitest run",
     "typecheck": "tsc --noEmit",

@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-// Web Worker entry point for HS Engine. All search work runs here so the board
+// Web Worker entry point for Horizon. All search work runs here so the board
 // stays responsive while the engine thinks.
 
 import type { AnalyzeOptions, EngineResult } from "../engine";
@@ -33,7 +33,7 @@ scope.onmessage = (event: MessageEvent<Request>) => {
     scope.postMessage({
       id: request.id,
       type: "error",
-      message: error instanceof Error ? error.message : "HS Engine search failed.",
+      message: error instanceof Error ? error.message : "Horizon search failed.",
     } satisfies Reply);
   }
 };
