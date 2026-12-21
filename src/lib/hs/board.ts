@@ -126,6 +126,14 @@ for (let sq = 0; sq < 64; sq++) {
   }
 }
 
+/** True when a pawn of `capturers` attacks `ep`, so the ep square changes the legal moves. */
+function epCapturePossible(ep: number, capturers: number, bbLo: Int32Array, bbHi: Int32Array): boolean {
+  if (ep < 0) return false;
+  const pawn = pieceOf(capturers, PAWN);
+  const idx = ((capturers ^ 1) << 6) | ep;
+  return ((PAWN_ATT_LO[idx]! & bbLo[pawn]!) | (PAWN_ATT_HI[idx]! & bbHi[pawn]!)) !== 0;
+}
+
 // Castling rights cleared when a piece moves from or is captured on a square.
 const CASTLE_CLEAR = new Uint8Array(64);
 CASTLE_CLEAR[0] = 2; // a1 -> white queenside
@@ -398,7 +406,8 @@ export class Board {
     }
     lo ^= Z_CASTLE_LO[this.castling]!;
     hi ^= Z_CASTLE_HI[this.castling]!;
-    if (this.ep >= 0) {
+    // An ep square that no enemy pawn can capture does not change the legal moves.
+    if (this.ep >= 0 && epCapturePossible(this.ep, this.side, this.bbLo, this.bbHi)) {
       lo ^= Z_EP_LO[this.ep]!;
       hi ^= Z_EP_HI[this.ep]!;
     }
@@ -716,10 +725,14 @@ export class Board {
     }
     if (this.ep >= 0) {
       const e = this.ep;
-      const eLo = e < 32 ? PAWN_ATT_LO[idx]! : 0;
-      const eHi = e >= 32 ? PAWN_ATT_HI[idx]! : 0;
-      if (e < 32 ? ((eLo >>> e) & 1) !== 0 : ((eHi >>> (e - 32)) & 1) !== 0) {
-        out[offset + count++] = encodeMove(sq, e, 0, FLAG_CAPTURE | FLAG_EP);
+      // An en passant capture needs the enemy pawn on the square behind the
+      // target. A hand-written FEN can name an ep square with no such pawn.
+      if (this.board[e - dir] === pieceOf(them, PAWN)) {
+        const eLo = e < 32 ? PAWN_ATT_LO[idx]! : 0;
+        const eHi = e >= 32 ? PAWN_ATT_HI[idx]! : 0;
+        if (e < 32 ? ((eLo >>> e) & 1) !== 0 : ((eHi >>> (e - 32)) & 1) !== 0) {
+          out[offset + count++] = encodeMove(sq, e, 0, FLAG_CAPTURE | FLAG_EP);
+        }
       }
     }
     return count;
@@ -896,7 +909,7 @@ export class Board {
     let hi = oldHashHi;
     lo ^= Z_CASTLE_LO[oldCastling]!;
     hi ^= Z_CASTLE_HI[oldCastling]!;
-    if (oldEp >= 0) {
+    if (oldEp >= 0 && epCapturePossible(oldEp, us, this.bbLo, this.bbHi)) {
       lo ^= Z_EP_LO[oldEp]!;
       hi ^= Z_EP_HI[oldEp]!;
     }
@@ -966,7 +979,7 @@ export class Board {
 
     lo ^= Z_CASTLE_LO[this.castling]!;
     hi ^= Z_CASTLE_HI[this.castling]!;
-    if (newEp >= 0) {
+    if (newEp >= 0 && epCapturePossible(newEp, them, this.bbLo, this.bbHi)) {
       lo ^= Z_EP_LO[newEp]!;
       hi ^= Z_EP_HI[newEp]!;
     }
@@ -1055,7 +1068,7 @@ export class Board {
     this.nullSide[d] = this.side;
     let lo = this.hashLo;
     let hi = this.hashHi;
-    if (this.ep >= 0) {
+    if (this.ep >= 0 && epCapturePossible(this.ep, this.side, this.bbLo, this.bbHi)) {
       lo ^= Z_EP_LO[this.ep]!;
       hi ^= Z_EP_HI[this.ep]!;
     }
@@ -1097,20 +1110,37 @@ export class Board {
       this.bbLo[pieceOf(BLACK, QUEEN)]! | this.bbHi[pieceOf(BLACK, QUEEN)]!;
     if (heavy !== 0) return false;
     let minors = 0;
+    let knights = 0;
+    let lightBishops = 0;
+    let darkBishops = 0;
     for (let t = KNIGHT; t <= BISHOP; t++) {
       for (let c = 0; c < 2; c++) {
         const p = pieceOf(c, t);
         let x = this.bbLo[p]!;
         while (x !== 0) {
-          x &= x - 1;
+          const bit = x & -x;
+          const sq = 31 - Math.clz32(bit);
+          x ^= bit;
           minors++;
+          if (t === KNIGHT) knights++;
+          else if (((sq >> 3) + (sq & 7)) & 1) darkBishops++;
+          else lightBishops++;
         }
         x = this.bbHi[p]!;
         while (x !== 0) {
-          x &= x - 1;
+          const bit = x & -x;
+          const sq = 63 - Math.clz32(bit);
+          x ^= bit;
           minors++;
+          if (t === KNIGHT) knights++;
+          else if (((sq >> 3) + (sq & 7)) & 1) darkBishops++;
+          else lightBishops++;
         }
       }
+    }
+    // Only bishops left: no mate is possible if they all live on one square colour.
+    if (knights === 0 && lightBishops + darkBishops >= 2) {
+      if (lightBishops === 0 || darkBishops === 0) return true;
     }
     return minors <= 1;
   }

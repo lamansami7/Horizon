@@ -41,6 +41,7 @@ import {
 } from "./board";
 import { evaluate as evaluate } from "./eval";
 import { nnueActive, setNnueEnabled } from "./nnue";
+import { allocateMoveTime } from "./time";
 
 const INF = 32000;
 const MATE = 30000;
@@ -49,7 +50,14 @@ const MAX_PLY = 128;
 const ABORT = { aborted: true } as const;
 
 export type HsAnalyzeOptions = {
-  movetime: number;
+  /** Fixed time per move in ms. Takes priority over the clock fields. */
+  movetime?: number;
+  /** Clock time left in ms and increment per move; used when movetime is absent. */
+  wtime?: number;
+  btime?: number;
+  winc?: number;
+  binc?: number;
+  movestogo?: number;
   depth: number;
   multipv?: number;
   position?: HistorySeed;
@@ -379,21 +387,39 @@ function mateAndCp(score: number): { scoreCp: number | null; mate: number | null
   return { scoreCp: score, mate: null };
 }
 
+// Scratch buffers shared by all searches on this thread. The engine is
+// single-threaded, and each analyze() call resets the tables whose contents
+// can survive between searches (killers, history, counter, move stack, eval
+// stack, PV lengths); the rest is scratch written before it is read. Reusing
+// them avoids allocating about half a megabyte for every move.
+const sharedKillers = new Int32Array(MAX_PLY * 2);
+const sharedHistory = new Int32Array(2 * 4096);
+const sharedCounter = new Int32Array(2 * 4096);
+const sharedMoveStack = new Int32Array(MAX_PLY);
+const sharedEvalStack = new Int32Array(MAX_PLY + 2);
+const sharedPvTable = new Int32Array(MAX_PLY * MAX_PLY);
+const sharedPvLength = new Int32Array(MAX_PLY);
+const sharedMoveBuf = new Int32Array(MAX_PLY * 256);
+const sharedScoreBuf = new Int32Array(MAX_PLY * 256);
+const sharedTmpScores = new Int32Array(256);
+const sharedTmpPvs: (number[] | null)[] = new Array(256).fill(null);
+const sharedTmpUsed = new Uint8Array(256);
+
 export class HsSearch {
   private readonly board: Board;
   private readonly tt = sharedTT;
-  private readonly killers = new Int32Array(MAX_PLY * 2);
-  private readonly history = new Int32Array(2 * 4096);
-  private readonly counter = new Int32Array(2 * 4096);
-  private readonly moveStack = new Int32Array(MAX_PLY);
-  private readonly evalStack = new Int32Array(MAX_PLY + 2);
-  private readonly pvTable = new Int32Array(MAX_PLY * MAX_PLY);
-  private readonly pvLength = new Int32Array(MAX_PLY);
-  private readonly moveBuf = new Int32Array(MAX_PLY * 256);
-  private readonly scoreBuf = new Int32Array(MAX_PLY * 256);
-  private readonly tmpScores = new Int32Array(256);
-  private readonly tmpPvs: (number[] | null)[] = new Array(256).fill(null);
-  private readonly tmpUsed = new Uint8Array(256);
+  private readonly killers = sharedKillers;
+  private readonly history = sharedHistory;
+  private readonly counter = sharedCounter;
+  private readonly moveStack = sharedMoveStack;
+  private readonly evalStack = sharedEvalStack;
+  private readonly pvTable = sharedPvTable;
+  private readonly pvLength = sharedPvLength;
+  private readonly moveBuf = sharedMoveBuf;
+  private readonly scoreBuf = sharedScoreBuf;
+  private readonly tmpScores = sharedTmpScores;
+  private readonly tmpPvs = sharedTmpPvs;
+  private readonly tmpUsed = sharedTmpUsed;
 
   private nodes = 0;
   private deadline = 0;
@@ -417,7 +443,7 @@ export class HsSearch {
 
   analyze(options: HsAnalyzeOptions, onInfo?: SearchInfo): EngineResult {
     const started = performance.now();
-    const movetime = Math.max(1, options.movetime);
+    const movetime = Math.max(1, allocateMoveTime(options, this.sideToMove === WHITE));
     const margin = Math.min(30, Math.max(2, Math.floor(movetime * 0.03)));
     this.deadline = started + Math.max(2, movetime - margin);
     this.multiPv = Math.max(1, Math.min(32, Math.floor(options.multipv ?? 1)));
@@ -430,6 +456,7 @@ export class HsSearch {
     this.counter.fill(0);
     this.moveStack.fill(0);
     this.evalStack.fill(0);
+    this.pvLength.fill(0);
     // Static evaluation of the root, used by the improving heuristic at ply 2.
     this.evalStack[0] = evaluate(this.board);
     if (options.fresh) this.tt.clear();
@@ -460,18 +487,14 @@ export class HsSearch {
       };
     }
 
-    // A shallow static fallback guarantees a legal move even if the clock
+    // Static scores give every root move a real score even if the clock
     // expires before the first completed iteration.
-    let bestFallback = rootMoves[0]!;
-    let bestFallbackScore = -INF;
-    for (const root of rootMoves) {
+    const fallbackScores = new Int32Array(rootMoves.length);
+    for (let i = 0; i < rootMoves.length; i++) {
+      const root = rootMoves[i]!;
       if (!this.board.makeMove(root.move)) continue;
-      const score = -evaluate(this.board);
+      fallbackScores[i] = -evaluate(this.board);
       this.board.unmakeMove();
-      if (score > bestFallbackScore) {
-        bestFallbackScore = score;
-        bestFallback = root;
-      }
     }
 
     let prevScore = 0;
@@ -514,8 +537,13 @@ export class HsSearch {
     }
 
     if (this.completedDepth === 0) {
+      for (let i = 0; i < rootMoves.length; i++) {
+        const root = rootMoves[i]!;
+        root.score = fallbackScores[i]!;
+        root.depth = 0;
+        root.pv = [root.move];
+      }
       rootMoves.sort((a, b) => b.score - a.score);
-      rootMoves[0] = bestFallback;
     }
 
     return this.snapshot(rootMoves, started);
@@ -761,17 +789,27 @@ export class HsSearch {
     beta: number,
     ply: number,
     canNull: boolean,
+    inCheckIn?: boolean,
   ): number {
     this.nodes++;
     if ((this.nodes & 511) === 0 && performance.now() >= this.deadline) throw ABORT;
+    // Mark the PV length at entry so early returns (draws, ply limit) never
+    // leave a stale value from an earlier search for the parent to copy.
+    this.pvLength[ply] = ply;
     const board = this.board;
     const pvNode = beta - alpha > 1;
     if (ply >= MAX_PLY - 2) return evaluate(board);
-    if (ply > 0 && (board.isRepetition() || board.isDrawByRule())) return 0;
-    const inCheck = board.inCheck();
+    if (ply > 0) {
+      if (board.isRepetition()) return 0;
+      if (board.isDrawByRule()) {
+        // Checkmate on the last move ends the game before a draw can apply.
+        if (board.inCheck() && !board.hasLegalMove()) return -MATE + ply;
+        return 0;
+      }
+    }
+    const inCheck = inCheckIn ?? board.inCheck();
     if (inCheck && ply < 80) depth++;
-    this.pvLength[ply] = ply;
-    if (depth <= 0) return this.quiesce(alpha, beta, ply);
+    if (depth <= 0) return this.quiesce(alpha, beta, ply, inCheck);
 
     const tt = this.tt;
     let ttMove = 0;
@@ -792,7 +830,7 @@ export class HsSearch {
     if (!pvNode && !inCheck && Math.abs(beta) < MATE_BOUND) {
       if (depth <= 6 && staticEval - 80 * depth >= beta) return staticEval;
       if (depth <= 2 && staticEval + 260 * depth <= alpha) {
-        const q = this.quiesce(alpha, beta, ply);
+        const q = this.quiesce(alpha, beta, ply, inCheck);
         if (q <= alpha) return q;
       }
     }
@@ -830,6 +868,7 @@ export class HsSearch {
     const prevMove = ply > 0 ? this.moveStack[ply - 1]! : 0;
     const futilityBase = staticEval + 100 * depth + 60;
     const lmpLimit = 3 + depth * depth + (improving ? 3 : 0);
+    const us = board.side;
 
     for (let mi = 0; mi < count; mi++) {
       this.pickMove(moves, offset, mi, count);
@@ -865,24 +904,24 @@ export class HsSearch {
       const givesCheck = board.inCheck();
       let score: number;
       if (legal === 1) {
-        score = -this.negamax(depth - 1, -beta, -alpha, ply + 1, true);
+        score = -this.negamax(depth - 1, -beta, -alpha, ply + 1, true, givesCheck);
       } else {
         let reduction = 0;
         if (depth >= 3 && legal >= 3 && isQuiet && !inCheck && !givesCheck) {
           reduction = LMR_TABLE[(Math.min(depth, 63) << 6) | Math.min(legal, 63)]!;
           if (pvNode) reduction = Math.max(0, reduction - 1);
           if (!improving) reduction++;
-          const hidx = board.side * 4096 + (moveFrom(move) << 6) + moveTo(move);
+          const hidx = us * 4096 + (moveFrom(move) << 6) + moveTo(move);
           if (this.history[hidx]! > 20000) reduction--;
           if (reduction < 0) reduction = 0;
           if (reduction > depth - 2) reduction = depth - 2;
         }
-        score = -this.negamax(depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, true);
+        score = -this.negamax(depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, true, givesCheck);
         if (score > alpha && reduction > 0) {
-          score = -this.negamax(depth - 1, -alpha - 1, -alpha, ply + 1, true);
+          score = -this.negamax(depth - 1, -alpha - 1, -alpha, ply + 1, true, givesCheck);
         }
         if (score > alpha && score < beta) {
-          score = -this.negamax(depth - 1, -beta, -alpha, ply + 1, true);
+          score = -this.negamax(depth - 1, -beta, -alpha, ply + 1, true, givesCheck);
         }
       }
       board.unmakeMove();
@@ -908,17 +947,17 @@ export class HsSearch {
               this.killers[ply * 2 + 1] = k0;
               this.killers[ply * 2] = move;
             }
-            const hidx = board.side * 4096 + (moveFrom(move) << 6) + moveTo(move);
+            const hidx = us * 4096 + (moveFrom(move) << 6) + moveTo(move);
             const value = this.history[hidx]! + depth * depth;
             this.history[hidx] = value > 400_000 ? 400_000 : value;
             if (prevMove) {
-              this.counter[board.side * 4096 + ((moveFrom(prevMove) << 6) | moveTo(prevMove))] = move;
+              this.counter[us * 4096 + ((moveFrom(prevMove) << 6) | moveTo(prevMove))] = move;
             }
           }
           break;
         }
       } else if (isQuiet) {
-        const hidx = board.side * 4096 + (moveFrom(move) << 6) + moveTo(move);
+        const hidx = us * 4096 + (moveFrom(move) << 6) + moveTo(move);
         const value = this.history[hidx]! - depth * depth;
         this.history[hidx] = value < -200_000 ? -200_000 : value;
       }
@@ -932,15 +971,20 @@ export class HsSearch {
     return bestScore;
   }
 
-  private quiesce(alpha: number, beta: number, ply: number): number {
+  private quiesce(alpha: number, beta: number, ply: number, inCheckIn?: boolean): number {
     this.nodes++;
     if ((this.nodes & 511) === 0 && performance.now() >= this.deadline) throw ABORT;
+    this.pvLength[ply] = ply;
     const board = this.board;
     if (ply >= MAX_PLY - 2) return evaluate(board);
-    if (board.isRepetition() || board.isDrawByRule()) return 0;
-    this.pvLength[ply] = ply;
+    if (board.isRepetition()) return 0;
+    if (board.isDrawByRule()) {
+      // A checkmate delivered on the move that fills the fifty-move clock wins.
+      if ((inCheckIn ?? board.inCheck()) && !board.hasLegalMove()) return -MATE + ply;
+      return 0;
+    }
     const alphaOrig = alpha;
-    const inCheck = board.inCheck();
+    const inCheck = inCheckIn ?? board.inCheck();
 
     let ttMove = 0;
     if (this.tt.probe(board.hashLo, board.hashHi, ply)) {

@@ -4,6 +4,8 @@
 // Move choice happens in the caller on top of these candidates. The engine
 // itself plays for maximum strength only and has no human-like move layer.
 
+import { allocateMoveTime } from "./hs/time";
+
 export type Candidate = {
   /** UCI move, e.g. "e2e4" or "e7e8q". */
   uci: string;
@@ -35,8 +37,14 @@ export type EngineResult = {
 };
 
 export type AnalyzeOptions = {
-  /** Hard time budget in ms. */
-  movetime: number;
+  /** Hard time budget in ms. Takes priority over the clock fields. */
+  movetime?: number;
+  /** Remaining clock time in ms and increment per move; used when movetime is absent. */
+  wtime?: number;
+  btime?: number;
+  winc?: number;
+  binc?: number;
+  movestogo?: number;
   /** Number of lines. One gives maximum search strength for the time budget. */
   multipv?: number;
   /** Full position history lets the engine detect repetitions. */
@@ -49,6 +57,10 @@ export type AnalyzeOptions = {
    */
   fresh?: boolean;
 };
+
+function fenWhiteToMove(fen: string): boolean {
+  return fen.trim().split(/\s+/)[1] !== "b";
+}
 
 type WorkerRequest =
   | { id: number; type: "ping" }
@@ -189,7 +201,7 @@ export class Engine {
         this.worker = null;
         this.spawn();
         reject(new Error("Horizon took too long and was restarted."));
-      }, Math.max(1000, options.movetime) + 8000);
+      }, Math.max(1000, allocateMoveTime(options, fenWhiteToMove(fen))) + 8000);
 
       this.pending = { id, resolve, reject, onInfo, timer, fen };
       void this.readyPromise
