@@ -10,18 +10,19 @@ This repo is for maximum playing strength only. The engine must play like a ches
 
 Horizon does not beat full-strength Stockfish yet. Work is in progress.
 
-Measured with the final build of this round, Stockfish 19, 250 ms per move, 48 games per level (both colours, 2 shards, paired openings):
+Measured with the final build of this round (commit `0480f6a`), 48 games per match, both colours, 2 shards. The Stockfish matches use Stockfish 19 at 250 ms per move with Horizon's default depth cap of 12 (`HS_DEPTH=12`). The A/B uses 100 ms per move with no depth cap:
 
-| Opponent | This round (final build) | Previous round (documented) |
-| -------- | ------------------------ | --------------------------- |
-| Full-strength Stockfish 19 | 2/48 = 4.2% (±2.9%), 0-4-44 | 4/48 = 8.3% (±4.0%), 0-8-40 |
-| Stockfish 19, strength dial 2900 | 13.5/48 = 28.1% (±6.5%), 0-27-21 | 15/48 = 31.3% (±6.7%), 1-28-19 |
+| Opponent | Fresh run (Dec 21, 2026) | Earlier run of the same build | Pooled (96 games) |
+| -------- | ------------------------ | ----------------------------- | ----------------- |
+| Full-strength Stockfish 19 | 3/48 = 6.3% (±3.5%), 0-6-42 | 2/48 = 4.2% (±2.9%), 0-4-44 | 5/96 = 5.2% (±2.3%) |
+| Stockfish 19, strength dial 2900 | 15.5/48 = 32.3% (±6.7%), 1-29-18 | 13.5/48 = 28.1% (±6.5%), 0-27-21 | 29/96 = 30.2% (±4.7%) |
+| Previous Horizon, A/B at 100 ms | 23/48 = 47.9% (±7.2%), 11-24-13 | 26/48 = 54.2% (±7.2%), 11-30-7 | 49/96 = 51.0% (±5.1%) |
 
-Uncertainty is one standard error, `sqrt(p * (1 - p) / 48)`. Both scores are within noise of the previous round (full strength: difference -4.2% ± 4.9%; dial 2900: difference -3.2% ± 9.3%). In these 250 ms matches Horizon averaged depth 11.2-11.4 and 133-152k nodes per move. Logs: `.anchors/sf-results/round3/final-full-s0.log`, `final-full-s1.log`, `final-2900-s0.log`, `final-2900-s1.log`.
+Uncertainty is one standard error, `sqrt(p * (1 - p) / n)`. Each match has 12 openings played twice with each colour (4 games per opening); the second shard repeats the first shard's 24 opening-colour pairs, so the standard errors are slightly optimistic. The A/B baseline is the engine at commit `514c778` (the version before this round). The fresh and earlier runs are two samples of the same two builds; the results are within noise. In the fresh 250 ms Stockfish matches Horizon averaged depth 11.1-11.3 and 134-148k nodes per move; Stockfish averaged depth 23.1 at dial 2900 and 37.8 at full strength. Horizon does not beat Stockfish. Full report with all checks and commands: [REPORT.md](REPORT.md). Logs: `.anchors/sf-results/round4/` (fresh) and `.anchors/sf-results/round3/` (earlier run).
 
 Controlled A/B matches at 100 ms per move, 48 games, both colours, paired openings:
 
-- This exact final build vs the original engine at the start of this round (commit `514c778`): **26/48 = 54.2% (±7.2%), 11 wins, 30 draws, 7 losses**. Average depth was 11.88 (new) vs 11.86 (old); nodes per move were 90,597 vs 86,503. This is 0.6 standard errors above 50%, so the match does not prove a strength gain. The fixes affect rare positions, and the measured gains are speed and reliability. Logs: `.anchors/sf-results/round3/ab-final-s0.log`, `ab-final-s1.log`.
+- This exact final build vs the original engine at the start of this round (commit `514c778`): fresh run **23/48 = 47.9% (±7.2%), 11 wins, 24 draws, 13 losses** (average depth 11.62 new vs 11.48 old; nodes per move 92,924 vs 90,530); earlier run 26/48 = 54.2% (±7.2%), 11 wins, 30 draws, 7 losses (average depth 11.88 vs 11.86; nodes per move 90,597 vs 86,503). Pooled 49/96 = 51.0% (±5.1%), so the matches do not prove a strength gain. The fixes affect rare positions, and the measured gains are speed and reliability. Logs: `.anchors/sf-results/round4/ab-prev-s0.log`, `ab-prev-s1.log`, and `.anchors/sf-results/round3/ab-final-s0.log`, `ab-final-s1.log`.
 - Bug-fix build (before the final exact speedups and the PV fix) vs the same baseline: 20.5/48 = 42.7% (±7.1%), 6 wins, 29 draws, 13 losses. Average depth was 11.95 (new) vs 11.78 (old); nodes per move were 88,264 vs 89,488. This is about 1.0 standard error below 50%, so the match does not show a difference. Logs: `.anchors/sf-results/round3/ab-batch1-s0.log`, `ab-batch1-s1.log`.
 - Search change tested and reverted: futility and late-move pruning skip check-giving quiet moves. It scored 23.5/48 = 49.0% (±7.2%), 10 wins, 27 draws, 11 losses, with lower average depth (more nodes per move). Logs: `.anchors/sf-results/round3/ab-s1-s0.log`, `ab-s1-s1.log`.
 
@@ -48,18 +49,18 @@ Time management:
 Exact speed changes (same nodes, same best moves, same scores at fixed depth):
 
 - The parent already computes `givesCheck` after `makeMove`; it now passes that value to the child (`negamax(..., givesCheck)`) and to quiescence instead of each node recomputing `inCheck()`. `kingDanger` uses `(units * units) >> 7` instead of `Math.floor(units * units / 128)`. Paired interleaved fixed-depth-9 benchmark on this VM: median 50.8 ms to 49.7 ms, minimum 50.1 ms to 48.8 ms (about 2-3% faster, identical node counts). Fixed-depth-6 node counts and results are identical on all 10 test positions (87,270 nodes).
-- Search scratch buffers (`killers`, `history`, `counter`, move stack, eval stack, PV table/length, move/score buffers, temporaries) are shared at module scope instead of allocating about 0.45 MB per search call. The tables that survive between searches are reset in `analyze()`.
+- Search scratch buffers (`killers`, `history`, `counter`, move stack, eval stack, PV table/length, move/score buffers, temporaries) are shared at module scope instead of allocating about 0.4 MB per search call. The tables that survive between searches are reset in `analyze()`.
 - NNUE active state is cached in one boolean, so `placePiece`/`removePiece`/`makeMove` do not call `getNnueModel()` in the hot path when NNUE is off.
 
 Verification for this round:
 
 - `bun run typecheck` — pass.
 - `bun run test` — 42 tests pass (was 33).
-- `bun run benchmark` — pass; opening search reaches depth 13 in 1.5 s at about 695k nodes/s on this VM.
+- `bun run benchmark` — pass; opening search reaches depth 13 in 1.5 s at about 695k nodes/s on this VM (cold run 651k nodes/s).
 - Deep perft (dev script): every case passes. Depth 5: startpos 4,865,609, position 3 674,624. Depth 4: Kiwipete 4,085,603, position 4 and its mirror 422,333, position 5 2,103,487, position 6 3,894,594. `makeMove`/`unmakeMove` restore FEN, hash, material/PST/phase on 6,723 leaves with 0 errors.
 - Cross-check against chess.js over 300 random games and 20,788 positions: legal move lists are identical (0 mismatches), the incremental hash equals a full recompute and a fresh `Board(fen)`, the classical evaluation is mirror-symmetric within ±1 cp, and unmaking every move restores the start position (0 state errors).
 - PV legality probe with shared transposition table: 720 searches, 3,290 PV moves, 0 illegal.
-- `bun scripts/nnue-validate.mjs` — all checks pass. At fixed depth 9 on this VM: classical 479,533 nps, NNUE 285,092 nps (NNUE is about 0.59x the classical speed).
+- `bun scripts/nnue-validate.mjs` — all checks pass. At fixed depth 9 on this VM: classical 526,339 nps, NNUE 281,685 nps (NNUE is about 0.54x the classical speed; an earlier run measured 0.59x).
 
 ### Previous rounds (kept for history)
 
@@ -133,6 +134,7 @@ Endgame knowledge is part of the classical evaluation: endgame piece-square tabl
 - `scripts/sf-arena.mjs` — match runner against Stockfish 19 (development only).
 - `scripts/ab-arena.mjs` — A/B match runner against a saved engine copy (development only).
 - `scripts/snapshot-baseline.sh` — saves the current engine into `.anchors/hs-baseline/` for an A/B match.
+- `REPORT.md` — latest measurement report (December 21, 2026): fresh A/B and Stockfish matches, depth, speed, and all check results.
 
 ## Run
 
