@@ -8,8 +8,8 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { Chess } from "chess.js";
-import { searchPosition as searchNew } from "../src/lib/hs/search.ts";
-import { searchPosition as searchOld } from "../.anchors/hs-baseline/search.ts";
+import { searchPosition as searchNew } from "../src/lib/horizon/search.ts";
+import { searchPosition as searchOld } from "../.anchors/horizon-baseline/search.ts";
 
 const ENV = process.env;
 const num = (k, d) => (ENV[k] === undefined ? d : Number(ENV[k]));

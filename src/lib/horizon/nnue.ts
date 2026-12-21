@@ -86,6 +86,18 @@ function decodeBase64(b64: string): Uint8Array | null {
   return o === out.length ? out : null;
 }
 
+/**
+ * Canonical model name. Models exported before the HORIZON rename carry the
+ * previous `hs-nnue-*` prefix. The name is metadata only (it is not covered
+ * by the checksum and does not affect inference), so legacy-named models
+ * still decode; they are reported under the new `horizon-nnue-*` prefix so
+ * status output uses one consistent identity.
+ */
+export function canonicalNnueName(name: string | undefined): string {
+  if (!name) return "horizon-nnue";
+  return name.startsWith("hs-nnue") ? "horizon-nnue" + name.slice("hs-nnue".length) : name;
+}
+
 /** Decode and validate an encoded model. Returns the reason on failure. */
 export function decodeNnueModel(encoded: NnueEncodedModel): { model: NnueModel | null; error: string } {
   const meta = encoded.meta as Partial<NnueEncodedModel["meta"]> | undefined;
@@ -109,7 +121,7 @@ export function decodeNnueModel(encoded: NnueEncodedModel): { model: NnueModel |
   const w1 = signed.slice(0, NNUE_INPUTS * hidden);
   const w2 = signed.slice(NNUE_INPUTS * hidden);
   return {
-    model: { version: 1, name: meta.name ?? "hs-nnue", hidden, w1, w2, checksum: meta.checksum >>> 0 },
+    model: { version: 1, name: canonicalNnueName(meta.name), hidden, w1, w2, checksum: meta.checksum >>> 0 },
     error: "",
   };
 }

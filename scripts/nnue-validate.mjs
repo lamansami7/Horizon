@@ -12,8 +12,8 @@
 // Usage: bun scripts/nnue-validate.mjs [--val .anchors/nnue-v2/run2-h128/val.jsonl] [--depth 9]
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { Board, moveToUci } from "../src/lib/hs/board.ts";
-import { evaluate, evaluateClassical } from "../src/lib/hs/eval.ts";
+import { Board, moveToUci } from "../src/lib/horizon/board.ts";
+import { evaluate, evaluateClassical } from "../src/lib/horizon/eval.ts";
 import {
   decodeNnueModel,
   getNnueModel,
@@ -21,9 +21,9 @@ import {
   nnueActive,
   nnueStatus,
   setNnueEnabled,
-} from "../src/lib/hs/nnue.ts";
-import { NNUE_MODEL_B64, NNUE_MODEL_META } from "../src/lib/hs/nnue_weights.ts";
-import { searchPosition } from "../src/lib/hs/search.ts";
+} from "../src/lib/horizon/nnue.ts";
+import { NNUE_MODEL_B64, NNUE_MODEL_META } from "../src/lib/horizon/nnue_weights.ts";
+import { searchPosition } from "../src/lib/horizon/search.ts";
 import { forwardInt, makeRng } from "./nnue-core.mjs";
 
 function arg(name, def) {

@@ -17,10 +17,10 @@
 
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { Board, moveToUci } from "../src/lib/hs/board.ts";
-import { evaluateClassical } from "../src/lib/hs/eval.ts";
-import { searchPosition } from "../src/lib/hs/search.ts";
-import { setNnueEnabled } from "../src/lib/hs/nnue.ts";
+import { Board, moveToUci } from "../src/lib/horizon/board.ts";
+import { evaluateClassical } from "../src/lib/horizon/eval.ts";
+import { searchPosition } from "../src/lib/horizon/search.ts";
+import { setNnueEnabled } from "../src/lib/horizon/nnue.ts";
 import { makeRng } from "./nnue-core.mjs";
 
 setNnueEnabled(false);
