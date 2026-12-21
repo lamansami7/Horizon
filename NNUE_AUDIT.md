@@ -6,6 +6,19 @@ task, on top of commit `f81ed3a` (branch
 measured, what was wrong, and why it matters. The later documents describe the
 new design, training results, benchmarks and matches.
 
+**Correction after the independent audit (December 21, 2026).** The holdout
+called "clean" below was found to have exact-FEN overlap with the training
+files: 2,203 of 16,456 static holdout positions (13.4%) and 2,339 of 17,794
+depth-8 holdout positions, including 27 of 200 static-holdout games with more
+than half of their FENs in training. The holdout was also what chose the
+bundled model and blend. The numbers in sections 2.1 and 2.2 stay as the
+baseline measurements made at the start of the task, but claims that the
+holdout was "never used for training or model selection" were wrong. Final
+accuracy numbers are re-measured on the disjoint subset with the committed
+`scripts/nnue-eval.mjs` in `NNUE_TRAINING_REPORT.md` (14,253 static positions
+/ 178 games; 15,455 depth-8 positions). Match results do not use the holdout
+and are unaffected.
+
 All engine code is our own. Stockfish 19 (official Linux binary, kept only in
 the ignored `.anchors/` folder) is used as an external testing opponent and,
 for this task, as an offline teacher for numeric evaluation labels in the
@@ -32,8 +45,9 @@ on 101,777 positions (1,197 games) from shallow self-play. Its own
 distillation validation error was 56.32 cp RMSE against HCE labels. Against a
 strong external evaluation it was no better than the function it copied.
 
-On a clean holdout of 17,794 positions (200 unseen games, seed 77, labelled
-with Stockfish 19 search depth 8):
+On the original holdout of 17,794 positions (games 5000-5199 of seed 77,
+labelled with Stockfish 19 search depth 8; overlap with training found later,
+see correction note):
 
 | Evaluator | RMSE vs Stockfish depth-8 | MAE | Bias | Sign accuracy (|cp| >= 50) |
 | --- | --- | --- | --- | --- |
@@ -42,7 +56,7 @@ with Stockfish 19 search depth 8):
 | Previous NNUE `hs-nnue-v2-distill-h128` | 271.47 cp | 198.79 | -62.85 | 85.6% |
 
 On the same holdout labelled with Stockfish 19 **static** evaluation (16,456
-positions; see section 4 about labels):
+positions; see section 4 about labels; overlap with training found later):
 
 | Evaluator | RMSE vs Stockfish static | MAE | Bias | Sign accuracy |
 | --- | --- | --- | --- | --- |
@@ -106,7 +120,7 @@ problem, but it interacted badly with small proof-of-concept hidden sizes.
 | --- | --- | --- | --- |
 | 1 | **Labels were weak HCE self-labels** (56 cp noise around HCE; 266 cp error vs strong evaluation). | A model cannot be much stronger than its teacher; with HCE labels, the best possible NNUE is a noisy HCE. | Use strong external teacher labels: Stockfish 19 search depth 8 (369k positions) and Stockfish 19 static NNUE evaluation; keep HCE labels only for comparison/baseline replication. |
 | 2 | **Input features cannot express piece interactions.** A single linear accumulator sums independent piece-square rows; mobility, pawn structure, king safety and attacks need products/relations. | Even a perfect trainer cannot fit strong evaluations with RMSE better than ~230 cp on search labels (measured), so play does not improve. | King-bucket inputs (own-king-relative weights) with more buckets (6, 16, 64) and hidden sizes tested experimentally; horizontal mirror augmentation; Huber loss. |
-| 3 | **Small, narrow training data.** 101,777 unique positions from 1,197 shallow Horizon games, random 2-5 ply openings, no phase/score statistics, no separate test set beyond the validation split. | King-bucket models overfit heavily (each bucket sees ~1/6 of the data); generalization to unseen games is poor. | 369k Stockfish-labelled positions (109k relabelled Horizon games + 260k Stockfish depth-8 self-play games from 26 openings), exact-FEN dedupe, game-level train/val split, phase/score statistics, separate 17.8k-position holdout never used for training or model selection. |
+| 3 | **Small, narrow training data.** 101,777 unique positions from 1,197 shallow Horizon games, random 2-5 ply openings, no phase/score statistics, no separate test set beyond the validation split. | King-bucket models overfit heavily (each bucket sees ~1/6 of the data); generalization to unseen games is poor. | 369k Stockfish-labelled positions (109k relabelled Horizon games + 260k Stockfish depth-8 self-play games from 26 openings), exact-FEN dedupe, game-level train/val split, phase/score statistics, separate 17.8k-position holdout (2.3k exact-FEN overlaps with training were found later; the disjoint subset is used for final numbers). |
 | 4 | **Training process**: MSE only, no augmentation, no early stopping/patience, no dataset statistics, metadata in the exported model did not record teacher or quantization, fixed validation cap. | Overfits silently, cannot compare training variants honestly, model files lack provenance. | Added `--mirror`, `--huber`, `--patience`, `--weight-decay`, dataset stats in `dataset.json`/`metrics.json`, teacher/quantization metadata in the model; float-checkpoint path reproducible. |
 | 5 | **Slow inference.** Fixed 128-stride accumulators and 512-byte undo copies, output loop over 128 units, no NNUE cache. | 27% score was partly a 1-ply depth loss (10.7 vs 11.7) and 2.3x fewer nodes per move. | Accumulator stride = hidden size, undo slot = 2*hidden, four-times smaller accumulator work at hidden 32-48; exact 2^18-entry NNUE score cache (3 MiB, cleared on model install); ordinary v1/v2/v3 compatibility. |
 | 6 | **Narrow validation and tests.** Version 3 did not exist; synthetic tests only covered version 2; no cache tests, no float-vs-quantized run comparison, no colour-reversal check. | Regressions in feature indexing and cache invalidation would go unnoticed. | New tests: version 3 (16-bucket) accumulator test, cache exactness/clearing, colour-reversal symmetry, numerical bound test, quantization sweep, extended `nnue-validate.mjs` covering buckets 1/6/16/64, geometry, cache and float/int checkpoint comparison. |

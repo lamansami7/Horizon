@@ -19,10 +19,21 @@ whole game ids.
 | --- | --- | --- | --- | --- |
 | Stockfish depth-8 search labels | `distill-sf-s0/s1`, `sf-s0/s1`, `sf2-s0/s1` | 368,996 raw, 357,069 kept | 4,027 | 109k positions from existing Horizon games relabelled + 260k positions from Stockfish depth-8 self-play over 26 openings plus random early deviations. `cp` = depth-8 search score. |
 | Stockfish static labels | `static-s0`, `static-s1` | 403,504 raw, 390,870 kept (12,634 exact duplicates) | 4,755 | Same FENs labelled with Stockfish `eval` ("Final evaluation" line, white side, flipped to stm; positions without a static eval or with `|cp| > 1500` skipped). |
-| Clean holdout (static) | `holdout-static.jsonl` | 16,456 | 200 (games 5000-5199 of seed 77) | Never used for training or model selection. |
-| Clean holdout (depth-8 search) | `holdout-sf-s0/s1` | 17,794 | 200 | Same games, depth-8 search labels. |
+| Holdout (static), raw | `holdout-static.jsonl` | 16,456 | 200 (games 5000-5199 of seed 77) | Not used for training. **Overlap check (audit):** 2,203 FENs (13.4%) also appear in the training files and 22 of 200 games had no disjoint positions left. Disjoint subset: 14,253 positions / 178 games. |
+| Holdout (depth-8 search), raw | `holdout-sf-s0/s1` | 17,794 | 200 | Same games, depth-8 search labels. Disjoint subset after the same FEN filter: 15,455 positions / 178 games (2,339 dropped). |
 | Residual training labels | `residual-s0/s1` | 403,503 raw, 390,869 kept | 4,771 | `cp_res = cp_static - classical(fen)`, mean +29, std 204. |
-| Residual holdout | `holdout-residual.jsonl` | 16,456 | 200 | Same transform on the static holdout. |
+| Residual holdout | `holdout-residual.jsonl` | 16,456 | 200 | Same transform on the raw static holdout; disjoint subset 14,253 / 178 games. |
+
+**Holdout caveat.** The original holdout was not fully disjoint from training
+(exact-FEN overlap, mostly opening and transposed positions), and it also
+influenced the choice of the bundled model and blend, so every accuracy table
+below is exploratory evidence, not a clean unbiased proof. All numbers in this
+report are re-measured on the disjoint subset with the committed
+`scripts/nnue-eval.mjs` (exact FEN match against all eight training files:
+`static-s0/s1`, `residual-s0/s1`, `distill-sf-s0/s1`, `sf-s0/s1`,
+`sf2-s0/s1`; near-duplicate transpositions are not filtered). The playing
+strength evidence in `NNUE_MATCH_RESULTS.md` does not use labels and is not
+affected.
 
 Static-label dataset statistics (train split of `run-static-b6-h32`, 352,144
 samples): std 382 cp, 157,954 samples with `|cp| < 100`, 99,369 with
@@ -70,7 +81,7 @@ Notes:
   train/validation gap shows fast overfitting with 6 or 16 buckets.
 - Static labels reduce validation RMSE by about 45 cp (180.9 for hidden 32).
   Hidden 48 fits the validation split better (176.9) but generalizes slightly
-  worse to the clean holdout (section 4).
+  worse on the disjoint holdout (section 4).
 - 16 buckets (version 3) fit the validation split about as well as 6 buckets
   (178.9 vs 180.9) but overfit the holdout (207.4 vs 200.6).
 - Huber loss (delta 150) did not improve depth-8 validation RMSE.
@@ -83,49 +94,55 @@ Notes:
   kept falling to 140 while validation stayed near 186. A slower learning rate
   (residual2) reached the same validation level with a later best epoch.
 
-Bands on the clean **static holdout** (RMSE / MAE in cp; quiet = `|cp| < 150`):
+Bands on the **disjoint static holdout** (n = 14,253 positions, 178 games;
+RMSE / MAE in cp; quiet = `|cp| < 150`). Produced by `scripts/nnue-eval.mjs`
+(seed for tie handling: sign counts `|cp| >= 10`):
 
 | Evaluator | Overall RMSE / MAE | Sign | `<100` band | `100-400` band | `>=400` band | Quiet `<150` |
 | --- | --- | --- | --- | --- | --- | --- |
-| Classical HCE | 214.3 / 155.9 | 87.8% | 112.3 / 70.5 | 185.1 / 143.4 | 306.6 / 262.4 | 117.7 / 75.7 |
-| Old bundled `hs-nnue-v3-distill-h128` | 220.5 / 162.1 | 89.2%* | - | - | - | - |
-| Previous `hs-nnue-v2-distill-h128` | 220.2 / 162.1 | 89.7%* | - | - | - | - |
-| Depth-8 search labels, b6-h32 | 214.8 / 160.3 | - | - | - | - | - |
-| Depth-8 search labels, b6-h48 | 218.1 / 162.3 | - | - | - | - | - |
-| Static, b6-h32 (pure) | 200.6 / 149.3 | 86.3% | 113.6 / 79.9 | 174.6 / 136.9 | 282.6 / 238.1 | 118.3 / 83.9 |
-| Static, b6-h48 (pure) | 203.3 / 151.1 | - | - | - | - | - |
-| Static, b16-h32 (pure) | 207.4 / 153.8 | - | - | - | - | - |
-| Static weighted, b6-h32 (pure) | 237.8 / 173.2 | 84.8% | 88.7 / 65.9 | 174.2 / 141.1 | 368.2 / 322.9 | 93.9 / 70.1 |
-| Static, b6-h32, blend 0.3 | 201.5 / 147.7 | 88.6% | 105.1 / 66.6 | 175.1 / 136.7 | 287.9 / 248.2 | 110.5 / 71.6 |
-| **Static, b6-h32, blend 0.5** | **196.9 / 145.1** | 88.3% | 103.9 / 67.6 | 171.5 / 134.2 | 280.6 / 241.5 | 109.2 / 72.3 |
-| Static, b6-h32, blend 0.7 | 195.8 / 145.0 | 87.7% | 105.7 / 71.1 | 170.7 / 133.8 | 277.9 / 237.7 | 110.8 / 75.5 |
-| Static weighted, b6-h32, blend 0.5 | 210.8 / 154.7 | 88.0% | 90.3 / 60.6 | 169.0 / 136.8 | 316.0 / 276.1 | 95.7 / 65.8 |
-| Residual, classical + 0.75*residual | 200.5 / 148.6 | 88.1% | 99.4 / 65.7 | 172.7 / 136.4 | 289.3 / 252.2 | 104.9 / 70.3 |
-| Residual2, classical + 0.75*residual | 199.6 / 147.8 | 88.0% | 97.8 / 65.5 | 170.7 / 134.4 | 289.2 / 251.9 | 103.3 / 70.0 |
+| Classical HCE | 215.1 / 156.8 | 86.5% | 112.7 / 71.3 | 185.6 / 144.2 | 304.8 / 259.8 | 117.2 / 76.1 |
+| Old bundled `hs-nnue-v3-distill-h128` | 222.0 / 163.8 | 84.2% | 120.6 / 79.5 | 192.8 / 151.4 | 312.3 / 265.2 | 125.1 / 84.2 |
+| Depth-8 search labels, b6-h32 | 218.4 / 163.4 | 82.8% | 125.1 / 90.4 | 190.2 / 149.4 | 304.1 / 254.2 | 128.9 / 93.3 |
+| Depth-8 search labels, b6-h48 | 223.7 / 167.3 | 82.4% | 119.0 / 86.8 | 191.5 / 151.6 | 317.3 / 267.8 | 122.7 / 89.6 |
+| Static, b6-h32 (pure) | 205.8 / 153.9 | 84.7% | 116.7 / 82.6 | 178.9 / 140.7 | 287.3 / 242.2 | 120.8 / 86.1 |
+| Static, b6-h48 (pure) | 208.1 / 155.1 | 83.6% | 113.5 / 81.4 | 179.9 / 141.6 | 292.9 / 246.3 | 117.9 / 85.0 |
+| Static, b16-h32 (pure) | 213.8 / 159.0 | 84.1% | 117.5 / 83.2 | 186.0 / 145.4 | 300.0 / 252.5 | 122.8 / 87.3 |
+| Static weighted, b6-h32 (pure) | 242.9 / 178.0 | 82.8% | 91.0 / 67.8 | 178.3 / 145.1 | 371.7 / 326.0 | 96.1 / 71.9 |
+| Static, b6-h32, blend 0.3 | 203.3 / 149.5 | 87.3% | 106.1 / 67.8 | 176.6 / 138.3 | 287.7 / 247.2 | 110.7 / 72.4 |
+| **Static, b6-h32, blend 0.5** | **199.6 / 147.7** | 87.1% | 105.4 / 69.2 | 173.9 / 136.4 | 281.7 / 241.8 | 110.0 / 73.5 |
+| **Static, b6-h32, blend 0.7** | **199.4 / 148.3** | 86.3% | 107.8 / 73.0 | 173.8 / 136.6 | 280.4 / 239.5 | 112.2 / 77.0 |
+| Static weighted, b6-h32, blend 0.5 | 213.2 / 157.2 | 86.6% | 91.7 / 62.1 | 171.4 / 139.2 | 315.9 / 275.3 | 96.5 / 67.0 |
+| Residual, classical + 0.75*residual | 202.9 / 150.0 | 87.3% | 100.9 / 65.8 | 175.4 / 138.1 | 289.4 / 250.8 | 105.8 / 70.1 |
+| Residual2, classical + 0.75*residual | 202.0 / 149.3 | 87.4% | 99.1 / 64.8 | 173.4 / 136.6 | 289.4 / 251.3 | 104.1 / 69.2 |
 
-`*` Sign accuracy for the old models comes from the separate `score-models`
-analysis (different tie handling); sign columns are not strictly comparable
-across tools. Band RMSE and MAE are from `eval-residual.mjs` on the same
-16,456 holdout positions. Bold marks the best overall configuration.
+Blend 0.5 and blend 0.7 are statistically tied on overall RMSE (199.6 vs
+199.4); blend 0.5 has lower MAE and lower quiet RMSE, so 0.5 is bundled. Bold
+marks the best overall configurations. Note that the old bundled model's RMSE
+here (222.0) is close to classical (215.1) on the disjoint set, unlike earlier
+numbers from the overlapping holdout.
 
-Depth-8 search holdout (17,794 positions): classical 265.66 RMSE / 193.21 MAE;
-old bundled 271.84 / 199.02; depth-8 b6-h48 266.72 / 198.09. Static-label
-models are not evaluated on search labels except for reference; they were
-selected on static labels.
+Depth-8 search holdout, disjoint subset (n = 15,455, 178 games): classical
+265.6 RMSE / 193.2 MAE; old bundled 272.5 / 199.8; depth-8 b6-h32 269.1 /
+200.3; depth-8 b6-h48 272.4 / 203.3; static b6-h32 265.9 / 196.8. On
+depth-8 labels none of the trained models beats classical RMSE; static
+b6-h32 ties it while static labels remain the better training target.
 
 Key observation: **pure static-label NNUE is better overall and better at
 large advantages, but worse than classical in quiet positions** (quiet RMSE
-118.3 vs 117.7; quiet MAE 83.9 vs 75.7). Blending with classical (w = 0.5-0.7)
-or training a residual model fixes the quiet band (103-109 RMSE) and lowers
-overall RMSE to 196-200, because the classical evaluation supplies mobility,
+120.8 vs 117.2; quiet MAE 86.1 vs 76.1). Blending with classical (w = 0.5-0.7)
+or training a residual model fixes the quiet band (104-110 RMSE) and lowers
+overall RMSE to 199-203, because the classical evaluation supplies mobility,
 pawn structure and king safety that a small piece-square network cannot learn.
-The weighted model pushes the quiet band further down (93.9-95.7) by giving up
-accuracy at large advantages.
+The weighted model pushes the quiet band further down (96) by giving up
+accuracy at large advantages (overall 242.9).
 
 ## 4. Move-choice quality (1-ply regret)
 
 Static RMSE alone did not predict playing strength, so move selection was
-measured directly on 395 positions from the fixed-depth-6 match games. For each
+measured directly on 395 positions from the fixed-depth-6 match games. This
+test was run with uncommitted dev scripts in `.anchors/nnue2/`
+(`policy-test.mjs`, `gamepos-sf.jsonl`) and is exploratory like the accuracy
+tables. For each
 position, every legal move was scored with Stockfish static evaluation (white
 side converted to the mover's view), giving an oracle best move. Each
 evaluator picks the move with the best 1-ply score; regret = oracle score
@@ -151,11 +168,18 @@ the match results in `NNUE_MATCH_RESULTS.md`.
 
 Bundled model: `hs-nnue-v4-static-b6-h32` (version 2, 6 king buckets, hidden
 32, Stockfish 19 static labels, 390,870 kept samples, 352,144 train, best
-epoch 10, trainer int val RMSE 180.92, export re-measured val RMSE 178.91,
-holdout pure RMSE 200.61, holdout blend-0.5 RMSE 196.9). It is more accurate
-than the old bundled model (220.5) and than classical (214.3) on the clean
+epoch 10, trainer int val RMSE 180.92 on a 20,000-sample validation subset,
+export re-measured val RMSE 178.91 on the full run validation split, disjoint
+holdout pure RMSE 205.8, holdout blend-0.5 RMSE 199.6). It is more accurate
+than the old bundled model (222.0) and than classical (215.1) on the disjoint
 holdout. Its exported metadata contains `blend: 0.5`, so enabling NNUE gives
 the hybrid configuration by default.
+
+Trainer note: the existing runs used an earlier trainer default that
+evaluated only the first 20,000 validation samples for epoch selection and
+metrics. The trainer now evaluates the full validation split by default
+(`--val-cap 0`); rerunning an old command reports full-split validation
+metrics and may pick a different best epoch. The bundled weights are unchanged.
 
 The match evidence is mixed and is detailed in `NNUE_MATCH_RESULTS.md`:
 
@@ -170,11 +194,11 @@ The match evidence is mixed and is detailed in `NNUE_MATCH_RESULTS.md`:
 
 Rejected or limited:
 
-- **Depth-8 search labels** for this small network: 13-18 cp worse on the
-  static holdout than static labels; fixed-depth-6 trial 5/12 (41.7%) vs
-  classical.
-- **16 king buckets** (version 3): more parameters, worse holdout (207.4
-  vs 200.6). Version 3 support stays in the runtime and pipeline for future
+- **Depth-8 search labels** for this small network: about 13-16 cp worse on
+  the disjoint static holdout than static labels; fixed-depth-6 trial 5/12
+  (41.7%) vs classical.
+- **16 king buckets** (version 3): more parameters, worse holdout (213.8
+  vs 205.8). Version 3 support stays in the runtime and pipeline for future
   larger datasets.
 - **Huber loss** on depth-8 labels: no validation gain.
 - **Balanced sample weighting**: better quiet-position RMSE, but gives up
@@ -197,12 +221,30 @@ bun scripts/nnue-export.mjs --run-dir .anchors/nnue2/run-static-b6-h32 \
 
 ```
 # Data (teacher labels) - run from the repo root; datasets live in .anchors/
+# Static-label files static-s0/s1 were built by relabelling the depth-8 position
+# files (Horizon game positions + Stockfish depth-8 self-play positions) with
+# Stockfish static eval. nnnue-sf-data.mjs generates the self-play positions;
+# the probe/game-position extraction script was a dev tool and is not committed.
 bun scripts/nnue-sf-label.mjs --in .anchors/nnue2/data/gamepos.jsonl --out .anchors/nnue2/data/gamepos-sf.jsonl --static 1
-# Train
+bun scripts/nnue-sf-label.mjs --in positions.jsonl --out static-s0.jsonl --static 1
+# Train (full validation split now default; old runs used a 20k subset)
 bun scripts/nnue-train.mjs --data .anchors/nnue2/data/static-s0.jsonl,.anchors/nnue2/data/static-s1.jsonl \
   --hidden 32 --buckets 6 --epochs 24 --batch 1024 --lr 0.025 --seed 11 --mirror 1 --patience 4 \
   --teacher "Stockfish 19 static evaluation (eval command)" --out-dir .anchors/nnue2/run-static-b6-h32
 # Export
 bun scripts/nnue-export.mjs --run-dir .anchors/nnue2/run-static-b6-h32 \
   --out src/lib/hs/nnue_weights.ts --name hs-nnue-v4-static-b6-h32
+# Accuracy on disjoint holdout (drops training FENs)
+TRAIN=.anchors/nnue2/data/static-s0.jsonl,.anchors/nnue2/data/static-s1.jsonl,.anchors/nnue2/data/distill-sf-s0.jsonl,.anchors/nnue2/data/distill-sf-s1.jsonl,.anchors/nnue2/data/sf-s0.jsonl,.anchors/nnue2/data/sf-s1.jsonl,.anchors/nnue2/data/sf2-s0.jsonl,.anchors/nnue2/data/sf2-s1.jsonl
+bun scripts/nnue-eval.mjs --val .anchors/nnue2/data/holdout-static.jsonl --train "$TRAIN" \
+  --specs "classical=classical,old-bundled=.anchors/nnue2/model-old-bundled.ts,static-b6-h32=.anchors/nnue2/model-static-b6-h32.ts:1,static-b6-h32-w05=.anchors/nnue2/model-static-b6-h32.ts:0.5" \
+  --write-clean .anchors/nnue2/data/holdout-static-clean.jsonl
+# Speed
+bun scripts/nnue-speed.mjs --depth 8 --rounds 3 \
+  --specs "classical=classical,old-bundled=.anchors/nnue2/model-old-bundled.ts,new-bundled=.anchors/nnue2/model-static-b6-h32.ts"
 ```
+
+The eight-file `--train` list above (the same list used for the canonical run)
+produced 416,760 training FENs and kept 14,253 of 16,456 holdout positions.
+`residual-s0/s1` has the same FENs as `static-s0/s1`, so adding it does not
+change the result.

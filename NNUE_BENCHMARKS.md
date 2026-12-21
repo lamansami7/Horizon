@@ -18,7 +18,19 @@ the same search parameters. Models:
 - new bundled: `hs-nnue-v4-static-b6-h32`, version 2, hidden 32, 6 buckets
   (147,488 int8 weights, 196,652 base64 bytes).
 
-Run A (new runtime measured first, then old runtime):
+Canonical run with the committed `scripts/nnue-speed.mjs` (same command:
+`bun scripts/nnue-speed.mjs --depth 8 --rounds 3 --specs
+"classical=classical,old-bundled=.anchors/nnue2/model-old-bundled.ts,new-bundled=.anchors/nnue2/model-static-b6-h32.ts"`),
+new runtime:
+
+| Runtime | Evaluator | Time | Nodes | NPS | NPS / classical |
+| --- | --- | --- | --- | --- | --- |
+| new | classical | 1301 ms | 1,619,817 | 1,245k | 1.00 |
+| new | old bundled h128 | 3222 ms | 1,637,640 | 508k | 0.41 |
+| new | new bundled b6-h32 | 2150 ms | 1,739,691 | 809k | 0.65 |
+
+The relative ratios match Run A (0.41-0.44x and 0.64-0.65x). Run A (new
+runtime measured first, then old runtime):
 
 | Runtime | Evaluator | Time | Nodes | NPS | NPS / classical |
 | --- | --- | --- | --- | --- | --- |
@@ -73,6 +85,13 @@ Notes and limits:
 | old | old bundled h128 | 18.4 ms | 5.5 ms |
 | old | new bundled b6-h32 | 8.3 ms | 1.5 ms |
 
+Canonical microbenchmark from `scripts/nnue-speed.mjs` (new runtime, 20000
+iterations, same process): classical 3.6 ms make+unmake / 0.4 ms cached
+evaluate; old bundled h128 20.6 ms / 0.2 ms; new bundled b6-h32 8.1 ms /
+0.2 ms. The repeated-position evaluate is now cached for both classical and
+NNUE, so those two 0.2 ms numbers are cache hits and do not measure inference
+cost.
+
 - Accumulator maintenance in make/unmake is the main NNUE cost: from 3.4 ms
   (classical) to 8.5 ms (hidden 32) or 21.3 ms (hidden 128) per 20,000
   make/unmake pairs.
@@ -115,17 +134,36 @@ plies less depth. Against the old bundled NNUE, the new blend reaches about
 
 `bun scripts/nnue-validate.mjs --val .anchors/nnue2/data/holdout-static.jsonl
 --run-dir .anchors/nnue2/run-static-b6-h32 --out .anchors/nnue2/validate.json`
-passes all checks (model metadata/corruption, 384 bucket-geometry cases,
-runtime-vs-reference inference on 507 positions with 0 mismatches, incremental
-accumulators over 210 positions and 360 synthetic bucket-model playout moves
-with 0 drift, antisymmetry and colour reversal on 507 positions, cache exactness
-and clearing, fallback, integer-vs-float checkpoint delta 0.16 cp, and
-synthetic version 1/2/3 models with 1/6/16/64 buckets). The validator reports
-agreement with classical on 500 holdout positions: RMSE 68.80 cp, MAE 49.81,
-bias -4.73, max 336 cp (pure bundled model, blend 0.5 default reported
-separately).
+passes all checks (model metadata/corruption, 512 bucket-geometry cases for
+1/6/16/64 buckets including the 1-bucket always-0 contract, runtime-vs-reference
+inference on 507 positions with 0 mismatches, incremental accumulators over 210
+positions and 360 synthetic bucket-model playout moves with 0 drift,
+antisymmetry and colour reversal on 507 positions, cache exactness and clearing,
+fallback, integer-vs-float checkpoint delta 0.16 cp, and synthetic version
+1/2/3 models with 1/6/16/64 buckets). The validator sets blend to 1 (pure NNUE)
+before its evaluation checks and reports agreement with classical on 500
+holdout positions: RMSE 137.68 cp, MAE 99.64, bias -9.42, max 673 cp. The
+latest validation run measured search speed at depth 9: classical 797k NPS vs
+pure bundled NNUE 614k NPS (0.77x; includes warmup, few positions).
 
-## 6. Other checks
+## 6. Reproducing accuracy and speed tables
+
+- Accuracy tables (holdout RMSE/MAE/bands/blends) are produced by the
+  committed `scripts/nnue-eval.mjs`. It drops every holdout FEN present in the
+  `--train` files unless `--allow-overlap` is given and reports dropped/kept
+  counts. Example:
+  `bun scripts/nnue-eval.mjs --val .anchors/nnue2/data/holdout-static.jsonl
+  --train .anchors/nnue2/data/static-s0.jsonl,.anchors/nnue2/data/static-s1.jsonl,.anchors/nnue2/data/distill-sf-s0.jsonl,.anchors/nnue2/data/distill-sf-s1.jsonl,.anchors/nnue2/data/sf-s0.jsonl,.anchors/nnue2/data/sf-s1.jsonl,.anchors/nnue2/data/sf2-s0.jsonl,.anchors/nnue2/data/sf2-s1.jsonl
+  --specs "classical=classical,old-bundled=.anchors/nnue2/model-old-bundled.ts,static-b6-h32-w05=.anchors/nnue2/model-static-b6-h32.ts:0.5"`.
+  It also writes the clean subset with `--write-clean <path>`.
+- Speed tables: `scripts/nnue-speed.mjs` (fixed-depth paired NPS plus optional
+  microbenchmark, `--micro 0` to skip).
+- Policy test (395 positions, 1-ply SF-static oracle, mean regret): data and
+  script are dev tools in `.anchors/nnue2/` (`data/gamepos-sf.jsonl`,
+  `policy-test.mjs`); they are not committed. Treat those numbers as
+  exploratory, like all accuracy numbers selected on the same holdout.
+
+## 7. Other checks
 
 - `bun run typecheck`: pass.
 - `bun run test`: 52/52 pass.

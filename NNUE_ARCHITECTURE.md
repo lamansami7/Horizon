@@ -35,8 +35,10 @@ evaluate(board):
 - `setNnueBlend(w)` sets the mix used while NNUE is active: `w = 1` is pure
   NNUE (or full residual), `w = 0` is pure classical, values between mix
   linearly with symmetric rounding. Each model can carry a recommended
-  `blend` in its metadata (default 1); `installNnueModel` applies that value.
-  The bundled model has `blend: 0.5`.
+  `blend` in its metadata (default 1); `installNnueModel` applies that value,
+  **overwriting any earlier user-set blend** (including resetting to 1 when a
+  model has no `blend`). Tests rely on this reset. The bundled model has
+  `blend: 0.5`.
 
 ## 2. Input features and king buckets
 
@@ -126,18 +128,28 @@ All scripts run with Bun (`scripts/nnue-*.mjs`, original code):
 | Script | Role |
 | --- | --- |
 | `nnue-core.mjs` | Shared feature extraction (`featuresFromFen`), `kingBucket`, `mirrorFen`, float/integer reference forward passes, quantization, checksum, base64 encode, model + TS module renderer. |
-| `nnue-train.mjs` | Loads JSONL `{game, ply, fen, cp}`, drops bad rows and `|cp| > 1500`, exact-FEN dedupe, game-level train/validation split (75/25 by game groups), optional mirror augmentation, full-batch/minibatch Adam with cosine LR, MSE or Huber loss, optional balanced-position sample weights, early stopping with patience, best-checkpoint selection (`--select rmse` or `weighted`), float and integer validation metrics (overall, bias, bias bands <100 / 100-400 / >=400), writes `config.json`, `dataset.json`, `history.jsonl`, `checkpoint.bin`, `checkpoint.json`, `metrics.json`, `val.jsonl`. |
-| `nnue-export.mjs` | Quantizes a checkpoint, re-measures integer validation RMSE, adds metadata and writes a model module (`--out`, `--name`, `--residual-scale`). |
-| `nnue-validate.mjs` | End-to-end validation: metadata/corruption checks, trainer/runtime agreement, accumulator consistency through castling/en-passant/promotions/null moves/unmake, antisymmetry, colour reversal, fallback, cache behaviour, synthetic v1/v2/v3 (1/6/16/64 bucket) models, bucket geometry on 384 cases, optional float-checkpoint vs int comparison, agreement with classical and fixed-depth speed. |
+| `nnue-train.mjs` | Loads JSONL `{game, ply, fen, cp}`, drops bad rows and `|cp| > 1500`, exact-FEN dedupe, game-level train/validation split (75/25 by game groups), optional mirror augmentation, full-batch/minibatch Adam with cosine LR, MSE or Huber loss, optional balanced-position sample weights, early stopping with patience, best-checkpoint selection (`--select rmse` or `weighted`), float and integer validation metrics on the full validation split (`--val-cap N` caps it; default 0 = full; earlier runs used the old built-in 20,000 cap), writes `config.json`, `dataset.json`, `history.jsonl`, `checkpoint.bin`, `checkpoint.json`, `metrics.json`, `val.jsonl`. |
+| `nnue-export.mjs` | Quantizes a checkpoint, re-measures integer validation RMSE on the full run validation split, adds metadata and writes a model module (`--out`, `--name`, `--residual-scale`). |
+| `nnue-validate.mjs` | End-to-end validation: metadata/corruption checks, trainer/runtime agreement, accumulator consistency through castling/en-passant/promotions/null moves/unmake, antisymmetry, colour reversal, fallback, cache behaviour, synthetic v1/v2/v3 (1/6/16/64 bucket) models, bucket geometry on 512 cases (including the 1-bucket always-0 contract), optional float-checkpoint vs int comparison, agreement with classical and fixed-depth speed. |
+| `nnue-eval.mjs` | Holdout evaluation: drops holdout FENs that appear in the given training files, reports dropped/kept counts, evaluates classical/models/blends/residual scales with RMSE, MAE, bias, sign accuracy, bands and quiet band; `--write-clean` saves the disjoint subset. |
+| `nnue-speed.mjs` | Paired fixed-depth NPS benchmark for classical and model specs, with optional make/unmake microbenchmark. |
 | `nnue-sf-label.mjs` | Development helper: labels JSONL FENs with Stockfish 19 search (`--depth`/`--nodes`) or Stockfish static evaluation (`--static 1`). Sharding and `--cap`. |
 | `nnue-sf-data.mjs` | Development helper: generates positions from Stockfish depth-8 self-play games over 26 openings with random early deviations. |
-| `nnue-engine-server.mjs` + `nnue-match.mjs` | Two-process match harness: each side runs in its own process (own TT and caches), paired openings with both colours, fixed time (`TIME_MS`) or fixed depth (`DEPTH`), optional `--model`, `--blend`, JSON + log output. |
+| `nnue-engine-server.mjs` + `nnue-match.mjs` | Two-process match harness: each side runs in its own process (own TT and caches), 48 paired openings with both colours (96 distinct pairs, so even `GAMES=96 SHARDS=2` has no repeated pair), fixed time (`TIME_MS`) or fixed depth (`DEPTH`), optional `--model`, `--blend`, JSON + log output. |
 
 Training details:
 
 - Forward pass matches the runtime integer/float inference in `nnue-core.mjs`
   (`forwardFloatFeatures`, `forwardIntFeatures`); `nnue-validate.mjs` checks
-  that runtime and trainer agree on sample positions.
+  that runtime and trainer agree on sample positions. The feature geometry and
+  inference math exist in both TypeScript (`src/lib/hs/nnue.ts`) and
+  `scripts/nnue-core.mjs`; the validator cross-checks them, but a feature or
+  bucket change must be made in both files.
+- Evaluation methodology: the holdout had exact-FEN overlap with training
+  (2,203 of 16,456 static holdout FENs) and was also used to pick the model
+  and blend. Accuracy numbers in `NNUE_TRAINING_REPORT.md` are re-measured on
+  the disjoint subset with `nnue-eval.mjs` and are exploratory; playing-strength
+  evidence in `NNUE_MATCH_RESULTS.md` does not use labels.
 - Adam with weight decay option (`--weight-decay`), cosine LR schedule,
   gradient clipping by projection into the int8-representable range derived
   from QA/QB. Defaults: `--epochs 24 --batch 1024 --lr 0.025 --mirror 1
@@ -181,10 +193,15 @@ the browser bundle.
 
 ```
 bun run typecheck
-bun run test                 # 51 tests
+bun run test                 # 52 tests
 bun run verify               # legal move / state / hash / NNUE accumulator checks
 bun run perft                # move generator checks
 bun run benchmark
 bun scripts/nnue-validate.mjs --val .anchors/nnue2/data/holdout-static.jsonl \
   --run-dir .anchors/nnue2/run-static-b6-h32
+bun scripts/nnue-eval.mjs --val .anchors/nnue2/data/holdout-static.jsonl \
+  --train .anchors/nnue2/data/static-s0.jsonl,.anchors/nnue2/data/static-s1.jsonl \
+  --specs "classical=classical,new=.anchors/nnue2/model-static-b6-h32.ts:0.5"
+bun scripts/nnue-speed.mjs --depth 8 --rounds 3 \
+  --specs "classical=classical,new=.anchors/nnue2/model-static-b6-h32.ts"
 ```

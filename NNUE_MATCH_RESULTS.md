@@ -9,10 +9,13 @@ points.
 - Harness: `scripts/nnue-match.mjs` + `scripts/nnue-engine-server.mjs`. Each
   side runs in its own engine process with its own transposition table and
   evaluation caches, like two separate engines.
-- Openings: paired openings with both colours. The new harness has 24 openings
-  (48 distinct opening-colour pairs); shard 0 plays games 0-23 (openings 0-11)
-  and shard 1 plays games 24-47 (openings 12-23). Every 48-game match below
-  marked "distinct" therefore has 48 different opening-colour pairs.
+- Openings: paired openings with both colours. The harness now has 48
+  openings (96 distinct opening-colour pairs). A 48-game match with `SHARDS=2`
+  uses openings 0-23 (shard 0: games 0-23, openings 0-11; shard 1: games 24-47,
+  openings 12-23), so every 48-game match below marked "distinct" has 48
+  different opening-colour pairs. A 96-game match (`GAMES=96 SHARDS=2`) uses
+  all 48 openings once per colour with no repeated pair. (An earlier version
+  had only 24 openings, so 96 games repeated pairs; that is fixed.)
 - Older matches (the baseline and the fixed-depth-7 match) used a 12-opening
   list where shard 1 repeated shard 0's 24 pairs. Those rows say "duplicated".
   Their standard error is optimistic: the effective sample is 24 pairs.
@@ -38,8 +41,8 @@ points.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | old bundled NNUE | classical | 100 ms | 48 | 13/48 = **27.1%** | ±6.4% | 2-22-24 | 10.72 / 51,002 / - | 11.74 / 118,170 / - | Baseline from `NNUE_AUDIT.md` (f81ed3a runtime, previous round). 12-opening list. |
 | 2 | depth-8 labels b6-h48 | classical | fixed depth 6 | 12 | 5/12 = 41.7% | ±14.2% | 2-6-4 | 6 / - / - | 6 / - / - | Exploratory trial; small sample. |
-| 3 | static b6-h32 (pure) | classical | fixed depth 7 | 48 | 10/48 = **20.8%** | ±6.6%* | 2-16-30 | 7 / 39k avg / ~0.5x | 7 / 190k avg / ~1.0x | *Duplicated opening pairs (24 distinct); true SE about ±10%. Candidate searched far fewer nodes at equal depth, mostly from eval-driven pruning. |
-| 4 | residual b6-h32 (0.75) | classical | fixed depth 6 | 48 | 19/48 = **39.6%** | ±7.1% | 8-22-18 | 6 / 13.4k / ~500k | 6 / 15.1k / ~570k | Distinct 48 pairs (shard 0: 9.5/24, shard 1: 9.5/24). |
+| 3 | static b6-h32 (pure) | classical | fixed depth 7 | 48 | 10/48 = **20.8%** | ±5.9%* | 2-16-30 | 7 / 53,759 / 511k | 7 / 251,982 / 1,030k | *Duplicated opening pairs (24 distinct); with 24 pairs the effective SE is about ±8.3%. Candidate searched far fewer nodes at equal depth, mostly from eval-driven pruning. |
+| 4 | residual b6-h32 (0.75) | classical | fixed depth 6 | 48 | 19/48 = **39.6%** | ±7.1% | 8-22-18 | 6 / 19,347 / 535k | 6 / 16,510 / 710k | Distinct 48 pairs (shard 0: 9.5/24, shard 1: 9.5/24). |
 | 5 | new blend 0.5 | classical | fixed depth 6 | 48 | 27.5/48 = **57.3%** | ±7.1% | 14-27-7 | 6 / 12.8k / 558k | 6 / 14.7k / 565k | Distinct 48 pairs. Better than classical at equal depth. |
 | 6 | new blend 0.5 | classical | 100 ms | 48 | 20.5/48 = **42.7%** | ±7.1% | 4-33-11 | 9.8 / 51.7k / 530k | 11.5 / 95.0k / 977k | Distinct 48 pairs. Slower eval costs ~1.7 plies. |
 | 7 | static b6-h32 (pure) | old bundled NNUE | fixed depth 6 | 48 | 15.5/48 = **32.3%** | ±6.8% | 4-23-21 | 6 / 11.5k / 478k | 6 / 15.3k / 404k | Distinct 48 pairs. Old bundled model plays better than the new pure model at equal depth. |
@@ -51,17 +54,19 @@ Match logs and JSON: `.anchors/nnue2/logs/match-*.log` and
 ## 3. What the matches say
 
 1. **Pure static-label NNUE is more accurate on paper but not stronger in
-   play.** It has much better RMSE against Stockfish static evaluation
-   (200.6 vs 220.5 for the old bundled model, 214.3 for classical), and it is
-   faster than the old bundled model, but at equal depth it scored only 20.8%
-   against classical (duplicated-opening match) and 32.3% against the old
-   bundled NNUE. A likely reason: its improvement is concentrated in
-   large-advantage positions, while it is slightly worse than classical in
-   quiet positions (quiet RMSE 118.3 vs 117.7, MAE 83.9 vs 75.7) and gives up
-   classical's explicit mobility, pawn-structure and king-safety terms.
+   play.** It has much better RMSE against Stockfish static evaluation on the
+   disjoint holdout (205.8 vs 222.0 for the old bundled model, 215.1 for
+   classical; see NNUE_TRAINING_REPORT.md), and it is faster than the old
+   bundled model, but at equal depth it scored only 20.8% against classical
+   (duplicated-opening match) and 32.3% against the old bundled NNUE. A likely
+   reason: its improvement is concentrated in large-advantage positions, while
+   it is slightly worse than classical in quiet positions (quiet RMSE 120.8 vs
+   117.2, MAE 86.1 vs 76.1) and gives up classical's explicit mobility,
+   pawn-structure and king-safety terms.
 2. **Blending with classical (w = 0.5) is much better.** It is more accurate
-   than both components on the holdout (RMSE 196.9) and it beat classical
-   57.3% ±7.1% at fixed depth 6. The gain is real at equal depth but modest.
+   than both components on the disjoint holdout (RMSE 199.6; quiet RMSE 110.0,
+   MAE 73.5) and it beat classical 57.3% ±7.1% at fixed depth 6. The gain is
+   real at equal depth but modest.
 3. **At 100 ms the blend loses to classical (42.7% ±7.1%).** With both
    evaluations on a cache miss, the blend runs at about 0.54x the classical
    nodes per second and reaches about 9.8 plies instead of 11.5. The depth loss
@@ -80,4 +85,11 @@ Match logs and JSON: `.anchors/nnue2/logs/match-*.log` and
    The 71.9% result is about 3.4 standard errors above 50% and is decisive
    for the old-vs-new NNUE comparison. A 96+ game 100 ms match between the new
    blend and classical would be needed to settle the small remaining
-   difference at real time controls.
+   difference at real time controls (the harness now has 48 openings, so 96
+games give 96 distinct opening-colour pairs).
+7. **The accuracy holdout had overlap with training; the match results are
+   unaffected.** An audit found 2,203 of 16,456 holdout FENs (13.4%) also
+   appeared in the training files. The accuracy tables were re-run on the
+   disjoint subset (14,253 positions, 178 games); conclusions do not change.
+   Match results use separate engine processes and labels play no role in
+   them.

@@ -35,9 +35,25 @@ merged into `main`. Full NNUE reports: [NNUE_AUDIT.md](NNUE_AUDIT.md),
 | 3 | New NNUE blend 0.5 vs classical (100 ms, 48 games) | **20.5/48 = 42.7%**, 4-33-11 | ±7.1% |
 | 4 | New NNUE pure vs old bundled NNUE (fixed depth 6, 48 games) | **15.5/48 = 32.3%**, 4-23-21 | ±6.8% |
 | 5 | Residual NNUE vs classical (fixed depth 6, 48 games) | **19/48 = 39.6%**, 8-22-18 | ±7.1% |
-| 6 | Holdout RMSE vs Stockfish 19 static (16,456 positions) | **200.61 pure, 196.9 blend 0.5** (classical 214.28, old bundled 220.49) | — |
-| 7 | Speed, new bundled model vs classical (depth 8) | **0.64-0.67x NPS** (old bundled 0.43x) | VM noise 5-25% |
+| 6 | Holdout RMSE vs Stockfish 19 static (disjoint subset, 14,253 positions; 2,203 overlapping FENs removed) | **205.8 pure, 199.6 blend 0.5** (blend 0.7 199.4; classical 215.1, old bundled 222.0) | exploratory (holdout also guided model choice) |
+| 7 | Speed, new bundled model vs classical (depth 8) | **0.65x NPS** (0.64-0.67x across runs; old bundled 0.41-0.43x) | VM noise 5-25% |
 | 8 | Typecheck, tests, verify, perft, benchmark, NNUE validation | **pass**, **52/52**, **pass**, **pass**, **pass**, **pass** | — |
+
+**Audit corrections (after the independent audit of this work).** The
+original holdout had exact-FEN overlap with training (2,203 of 16,456 static
+positions, 13.4%; 27 of 200 games with more than half their positions in
+training) and had also been used to pick the model and blend. Accuracy was
+re-measured on the disjoint subset (14,253 positions, 178 games) with the new
+committed `scripts/nnue-eval.mjs`; conclusions hold, but accuracy is
+"exploratory" evidence, while the match results (which do not use labels) are
+the independent evidence. Also fixed: validator agreement numbers in docs
+(pure bundled RMSE 137.68, MAE 99.64), two match-table rows (depth-7 pure
+nodes/NPS/SE, residual nodes/NPS), `nnueKingBucket(..., 1)` now returns 0 as
+documented, trainer validation cap removed (full validation split by default,
+`--val-cap N` to cap; old runs used 20,000 samples), match harness extended to
+48 openings (96 distinct pairs, so even 96-game runs repeat nothing), and new
+`scripts/nnue-eval.mjs` / `scripts/nnue-speed.mjs` make the accuracy and speed
+tables reproducible.
 
 What changed:
 
@@ -67,9 +83,9 @@ What changed:
   plays worse than the old bundled model at equal depth (32.3%), so the blend
   is the default NNUE configuration. Classical remains the engine default.
 - **Checks:** `bun scripts/nnue-validate.mjs --val .anchors/nnue2/data/holdout-static.jsonl --run-dir .anchors/nnue2/run-static-b6-h32`
-  passes all checks (see NNUE_BENCHMARKS.md); `bun run typecheck`,
-  `bun run test` (52/52), `bun run verify`, `bun run perft` and
-  `bun run benchmark` pass.
+  passes all checks (512 geometry cases; see NNUE_BENCHMARKS.md);
+  `bun run typecheck`, `bun run test` (52/52), `bun run verify`, `bun run perft`
+  and `bun run benchmark` pass.
 
 The rest of this report is the earlier audit round and is kept for history.
 
