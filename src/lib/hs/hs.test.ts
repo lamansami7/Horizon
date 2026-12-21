@@ -14,8 +14,11 @@ import {
   getNnueModel,
   installNnueModel,
   nnueActive,
+  nnueCacheHas,
   nnueChecksum,
+  nnueEvaluate,
   nnueStatus,
+  setNnueBlend,
   setNnueEnabled,
 } from "./nnue";
 import { NNUE_MODEL_B64, NNUE_MODEL_META } from "./nnue_weights";
@@ -278,6 +281,7 @@ describe("Horizon NNUE subsystem", () => {
 
   it("keeps incremental accumulators equal to a full refresh and is antisymmetric", () => {
     setNnueEnabled(true);
+    setNnueBlend(1);
     try {
       expect(nnueActive()).toBe(true);
       const fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1";
@@ -441,6 +445,7 @@ describe("Horizon NNUE subsystem", () => {
     board.refreshAcc();
     expect(evalCacheHas(board)).toBe(false);
     setNnueEnabled(true);
+    setNnueBlend(1);
     try {
       const nnueScore = evaluate(board);
       expect(evalCacheHas(board)).toBe(false);
@@ -525,6 +530,238 @@ describe("Horizon NNUE subsystem", () => {
       expect(res.candidates[0]?.mate).toBe(1);
     } finally {
       setNnueEnabled(false);
+    }
+  });
+
+  it("keeps version 3 king-bucket accumulators exact and clears the NNUE cache on model change", () => {
+    const hidden = 8;
+    const buckets = 16;
+    const bytes = new Uint8Array(buckets * 768 * hidden + hidden);
+    for (let i = 0; i < bytes.length; i++) {
+      let x = Math.imul(i + 1, 2246822519) >>> 0;
+      x ^= x >>> 13;
+      bytes[i] = x & 0xff;
+    }
+    let raw = "";
+    for (let i = 0; i < bytes.length; i++) raw += String.fromCharCode(bytes[i]!);
+    const encoded = {
+      meta: { version: 3, name: "test-b16-h8", hidden, buckets, checksum: nnueChecksum(bytes) },
+      b64: btoa(raw),
+    };
+    expect(installNnueModel(encoded)).toBe(true);
+    // Version 3 requires 16 or 64 buckets.
+    expect(decodeNnueModel({ meta: { ...encoded.meta, buckets: 6 }, b64: encoded.b64 }).model).toBeNull();
+    expect(decodeNnueModel({ meta: { ...encoded.meta, buckets: 32 }, b64: encoded.b64 }).model).toBeNull();
+    expect(decodeNnueModel({ meta: { ...encoded.meta, version: 2 }, b64: encoded.b64 }).model).toBeNull();
+    setNnueEnabled(true);
+    try {
+      expect(getNnueModel()!.version).toBe(3);
+      expect(getNnueModel()!.buckets).toBe(16);
+      const board = new Board("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+      board.refreshAcc();
+      expect(board.checkAcc()).toBe(0);
+      const walk = [
+        "e1e2", "e8e7", "e2e3", "e7e6", "e3d4", "e6d6",
+        "d4c4", "d6c6", "c4b4", "c6b6", "b4a4", "b6a6", "a4a3", "a6a7",
+      ];
+      for (const uci of walk) {
+        const mv = board.legalMoves().find((m) => moveToUci(m) === uci);
+        expect(mv, uci).toBeDefined();
+        expect(board.makeMove(mv!)).toBe(true);
+        expect(board.checkAcc()).toBe(0);
+        const fresh = new Board(board.fen());
+        fresh.refreshAcc();
+        expect(evaluate(board)).toBe(evaluate(fresh));
+      }
+      // The first evaluate() fills the NNUE cache; installing a model clears it.
+      expect(nnueCacheHas(board)).toBe(true);
+      const before = evaluate(board);
+      expect(installNnueModel(encoded)).toBe(true);
+      expect(nnueCacheHas(board)).toBe(false);
+      expect(evaluate(board)).toBe(before);
+      // Reusing a board with a v3 model: king crosses a bucket border and the
+      // perspective accumulator must be rebuilt (also covered by checkAcc).
+      const castle = new Board("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1");
+      castle.refreshAcc();
+      const oo = castle.legalMoves().find((m) => moveToUci(m) === "e1g1");
+      expect(oo).toBeDefined();
+      expect(castle.makeMove(oo!)).toBe(true);
+      expect(castle.checkAcc()).toBe(0);
+      const freshCastle = new Board(castle.fen());
+      freshCastle.refreshAcc();
+      expect(evaluate(castle)).toBe(evaluate(freshCastle));
+      // Random playout keeps both accumulators exact, including unmake.
+      let state = 0x2468ace1;
+      const rnd = () => {
+        state ^= state << 13;
+        state ^= state >>> 17;
+        state ^= state << 5;
+        return (state >>> 0) / 4294967296;
+      };
+      const play = new Board("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1");
+      play.refreshAcc();
+      const seen: string[] = [play.fen()];
+      for (let ply = 0; ply < 50; ply++) {
+        const legal = play.legalMoves();
+        if (!legal.length) break;
+        if (!play.makeMove(legal[Math.floor(rnd() * legal.length)]!)) break;
+        seen.push(play.fen());
+        expect(play.checkAcc()).toBe(0);
+      }
+      while (play.histPly > 0) {
+        play.unmakeMove();
+        expect(play.checkAcc()).toBe(0);
+      }
+      expect(play.fen()).toBe(seen[0]);
+    } finally {
+      setNnueEnabled(false);
+      expect(installNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 })).toBe(true);
+    }
+  });
+
+  it("adds a residual model on top of the classical evaluation", () => {
+    const hidden = 8;
+    const buckets = 16;
+    const bytes = new Uint8Array(buckets * 768 * hidden + hidden);
+    for (let i = 0; i < bytes.length; i++) {
+      let x = Math.imul(i + 7, 2654435761) >>> 0;
+      x ^= x >>> 15;
+      bytes[i] = x & 0xff;
+    }
+    let raw = "";
+    for (let i = 0; i < bytes.length; i++) raw += String.fromCharCode(bytes[i]!);
+    const meta = { version: 3, name: "test-residual", hidden, buckets, checksum: nnueChecksum(bytes) };
+    const encoded = { meta: { ...meta, residual: 0.75 }, b64: btoa(raw) };
+    expect(installNnueModel(encoded)).toBe(true);
+    expect(decodeNnueModel({ meta: { ...meta, residual: -1 }, b64: encoded.b64 }).model).toBeNull();
+    expect(decodeNnueModel({ meta: { ...meta, residual: "x" }, b64: encoded.b64 }).model).toBeNull();
+    expect(getNnueModel()!.residual).toBe(0.75);
+    setNnueEnabled(true);
+    try {
+      const board = new Board("r2q1rk1/pp1bbppp/2n1pn2/2pp4/3P1B2/2PBPN2/PP1N1PPP/R2Q1RK1 w - - 0 9");
+      board.refreshAcc();
+      const rawScore = nnueEvaluate(board)!;
+      const classical = evaluateClassical(board);
+      expect(nnueStatus().residual).toBe(0.75);
+      expect(evaluate(board)).toBe(Math.round(classical + 0.75 * rawScore));
+      setNnueBlend(0.5);
+      expect(evaluate(board)).toBe(Math.round(classical + 0.375 * rawScore));
+      setNnueBlend(0);
+      expect(evaluate(board)).toBe(classical);
+      setNnueBlend(1);
+      // The residual part is antisymmetric; the classical part keeps its tempo term.
+      const black = new Board(board.fen().replace(" w ", " b "));
+      expect(nnueEvaluate(black)).toBe(-rawScore);
+      const symRound = (x: number) => (x >= 0 ? Math.round(x) : -Math.round(-x));
+      expect(evaluate(black)).toBe(symRound(evaluateClassical(black) + 0.75 * -rawScore));
+    } finally {
+      setNnueBlend(1);
+      setNnueEnabled(false);
+      expect(installNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 })).toBe(true);
+    }
+  });
+
+  it("applies and validates the default blend stored in model metadata", () => {
+    const hidden = 8;
+    const buckets = 16;
+    const bytes = new Uint8Array(buckets * 768 * hidden + hidden);
+    for (let i = 0; i < bytes.length; i++) {
+      let x = Math.imul(i + 13, 3266489917) >>> 0;
+      x ^= x >>> 14;
+      bytes[i] = x & 0xff;
+    }
+    let raw = "";
+    for (let i = 0; i < bytes.length; i++) raw += String.fromCharCode(bytes[i]!);
+    const meta = { version: 3, name: "test-blend", hidden, buckets, checksum: nnueChecksum(bytes) };
+    expect(installNnueModel({ meta: { ...meta, blend: 0.5 }, b64: btoa(raw) })).toBe(true);
+    expect(decodeNnueModel({ meta: { ...meta, blend: 0 }, b64: btoa(raw) }).model).toBeNull();
+    expect(decodeNnueModel({ meta: { ...meta, blend: 1.5 }, b64: btoa(raw) }).model).toBeNull();
+    expect(decodeNnueModel({ meta: { ...meta, blend: "x" }, b64: btoa(raw) }).model).toBeNull();
+    setNnueEnabled(true);
+    try {
+      expect(getNnueModel()!.blend).toBe(0.5);
+      expect(nnueStatus().blend).toBe(0.5);
+      const board = new Board("r2q1rk1/pp1bbppp/2n1pn2/2pp4/3P1B2/2PBPN2/PP1N1PPP/R2Q1RK1 w - - 0 9");
+      board.refreshAcc();
+      const rawScore = nnueEvaluate(board)!;
+      const classical = evaluateClassicalFresh(board);
+      const symRound = (x: number) => (x >= 0 ? Math.round(x) : -Math.round(-x));
+      expect(evaluate(board)).toBe(symRound(classical + 0.5 * (rawScore - classical)));
+      setNnueBlend(0.25);
+      expect(evaluate(board)).toBe(symRound(classical + 0.25 * (rawScore - classical)));
+      // Re-installing the model restores its metadata blend.
+      expect(installNnueModel({ meta: { ...meta, blend: 0.5 }, b64: btoa(raw) })).toBe(true);
+      expect(nnueStatus().blend).toBe(0.5);
+    } finally {
+      setNnueBlend(1);
+      setNnueEnabled(false);
+      expect(installNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 })).toBe(true);
+    }
+  });
+
+  it("caches exact NNUE scores, isolates them from classical scores, and is colour-symmetric", () => {
+    const fen = "r2q1rk1/pp1bbppp/2n1pn2/2pp4/3P1B2/2PBPN2/PP1N1PPP/R2Q1RK1 w - - 0 9";
+    setNnueEnabled(true);
+    setNnueBlend(1);
+    try {
+      const board = new Board(fen);
+      const hadClassical = evalCacheHas(board);
+      const score = evaluate(board);
+      expect(nnueCacheHas(board)).toBe(true);
+      expect(evalCacheHas(board)).toBe(hadClassical);
+      // A cached value equals the value on a fresh board.
+      const fresh = new Board(fen);
+      fresh.refreshAcc();
+      expect(evaluate(fresh)).toBe(score);
+      // Changing the side to move negates the score and uses its own key.
+      const blackFen = fen.replace(" w ", " b ");
+      const black = new Board(blackFen);
+      expect(evaluate(black)).toBe(-score);
+      // Colour reversal: swap colours, flip ranks and swap the side to move.
+      const parts = fen.split(/\s+/);
+      const rows = parts[0]!
+        .split("/")
+        .reverse()
+        .map((row) =>
+          [...row].map((ch) => (ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase())).join(""),
+        );
+      const rights = parts[2] === "-" ? "-" : [...parts[2]!].map((ch) => (ch === ch.toUpperCase() ? ch.toLowerCase() : ch.toUpperCase())).join("");
+      const rev = new Board(`${rows.join("/")} ${parts[1] === "w" ? "b" : "w"} ${rights} - 0 9`);
+      rev.refreshAcc();
+      expect(evaluate(rev)).toBe(score);
+    } finally {
+      setNnueEnabled(false);
+    }
+  });
+
+  it("keeps NNUE scores bounded even with saturated accumulators", () => {
+    // All feature weights and output weights at the int8 limits.
+    const hidden = 8;
+    const bytes = new Uint8Array(768 * hidden + hidden);
+    bytes.fill(127, 0, 768 * hidden + hidden);
+    let raw = "";
+    for (let i = 0; i < bytes.length; i++) raw += String.fromCharCode(bytes[i]!);
+    const model = {
+      meta: { version: 1, name: "saturated", hidden, checksum: nnueChecksum(bytes), teacher: "synthetic" },
+      b64: btoa(raw),
+    };
+    expect(installNnueModel(model)).toBe(true);
+    setNnueEnabled(true);
+    try {
+      expect(getNnueModel()!.version).toBe(1);
+      expect(getNnueModel()!.hidden).toBe(hidden);
+      const board = new Board("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+      board.refreshAcc();
+      expect(board.checkAcc()).toBe(0);
+      const score = evaluate(board);
+      expect(Number.isFinite(score)).toBe(true);
+      expect(Math.abs(score)).toBeLessThanOrEqual(32000);
+      const fresh = new Board(board.fen());
+      fresh.refreshAcc();
+      expect(evaluate(fresh)).toBe(score);
+    } finally {
+      setNnueEnabled(false);
+      expect(installNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 })).toBe(true);
     }
   });
 });

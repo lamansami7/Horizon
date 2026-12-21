@@ -9,7 +9,7 @@
 // Scores are centipawns. Internally `mg` and `eg` are white minus black; the
 // result is returned from the side-to-move perspective.
 
-import { nnueActive, nnueEvaluate } from "./nnue";
+import { getNnueBlend, getNnueModel, nnueActive, nnueEvaluate } from "./nnue";
 import {
   BISHOP,
   BLACK,
@@ -185,7 +185,23 @@ function kingDanger(units: number): number {
 export function evaluate(board: Board): number {
   if (nnueActive()) {
     const score = nnueEvaluate(board);
-    if (score !== null) return score;
+    if (score !== null) {
+      const w = getNnueBlend();
+      const residual = getNnueModel()?.residual ?? 0;
+      if (residual > 0) {
+        // Residual models predict a correction on top of classical evaluation.
+        if (w === 0) return evaluateClassical(board);
+        const classical = evaluateClassical(board);
+        const mixed = classical + residual * w * score;
+        return mixed >= 0 ? Math.round(mixed) : -Math.round(-mixed);
+      }
+      if (w === 1) return score;
+      const classical = evaluateClassical(board);
+      if (w === 0) return classical;
+      // Symmetric rounding keeps the blended score antisymmetric.
+      const mixed = classical + w * (score - classical);
+      return mixed >= 0 ? Math.round(mixed) : -Math.round(-mixed);
+    }
   }
   return evaluateClassical(board);
 }

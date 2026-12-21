@@ -1,28 +1,34 @@
-// Original NNUE-style neural evaluation for Horizon.
+// Neural evaluation (NNUE) for Horizon.
 //
-// Design (see AGENTS.md and README.md for the measured background):
+// Design (see NNUE_ARCHITECTURE.md and NNUE_AUDIT.md for the measured background):
 //   * Piece-square inputs per perspective: 6 piece types x 2 colours (own /
 //     enemy relative to the perspective) x 64 squares = 768, with the board
 //     flipped for the black perspective. One accumulator per perspective is
-//     updated incrementally when pieces move.
-//   * Model version 2 adds king buckets: every perspective's 768 inputs are
-//     repeated for `buckets` positions of its own king (6 buckets: the
-//     king's rank zone times its mirrored-file zone). The own-king bucket
-//     selects the weights, so the network can learn king-relative terms
-//     (king safety and king activity) that plain piece-square weights cannot
-//     express. When a king moves to another bucket, that perspective's
-//     accumulator is rebuilt from the board. Version 1 models (buckets = 1)
-//     still load and behave exactly as before.
+//     updated incrementally when pieces move. The accumulator stores `hidden`
+//     values per perspective (perspective 1 starts at index `hidden`).
+//   * Model versions:
+//       - version 1: one bucket (no king information in the feature index).
+//       - version 2: 6 own-king buckets (rank group x mirrored-file group).
+//       - version 3: 16 or 64 own-king buckets (4 rank groups x 4 mirrored-file
+//         groups, or the exact king square).
+//     The own-king bucket selects the first-layer weights, so the network can
+//     learn king-relative terms (king safety, pawn shelter, king activity).
+//     When a king moves to another bucket, that perspective's accumulator is
+//     rebuilt from the board. Older versions still load and work as before.
 //   * One hidden layer with a clipped ReLU: acc accumulates integer feature
 //     weights; the activation is clamp(acc, 0, NNUE_CLAMP).
 //   * Integer output layer shared by both perspectives. The score is
 //     out(stm perspective) - out(enemy perspective), so the evaluation is
 //     antisymmetric by construction.
 //   * Quantized int8 weights, int16 accumulators, integer inference.
+//   * Exact evaluation cache: the score depends only on the position and the
+//     active model, so a direct-mapped 2^18-entry cache (3 MiB) stores scores
+//     by Zobrist key. It is cleared when a new model is installed. The
+//     classical evaluation has its own separate cache in eval.ts.
 //   * The model is bundled as base64 with metadata (version, hidden size,
 //     bucket count, checksum). It is validated before use; any failure falls
 //     back to the classical evaluation. The classical evaluation stays the
-//     default because it measures stronger in A/B matches.
+//     default unless a measured A/B match shows a gain.
 //
 // Written from scratch for this project; no external engine code is used.
 
@@ -33,6 +39,8 @@ export const NNUE_INPUTS = 768;
 export const NNUE_MAX_H = 128;
 /** King-bucket count of model version 2 (6: rank group times mirrored-file group). */
 export const NNUE_BUCKET_COUNT = 6;
+/** King-bucket counts accepted by model version 3. */
+export const NNUE_V3_BUCKETS = [16, 64] as const;
 /** Scale of the int8 feature weights (int = round(float * QA)). */
 export const NNUE_QA = 32;
 /** Scale of the int8 output weights (int = round(float / 100 * QB)). QA * QB = 4096. */
@@ -41,7 +49,7 @@ export const NNUE_QB = 128;
 export const NNUE_CLAMP = 64;
 
 export type NnueEncodedModel = {
-  meta: { version: number; name?: string; hidden: number; buckets?: number; checksum: number };
+  meta: { version: number; name?: string; hidden: number; buckets?: number; checksum: number } & Record<string, unknown>;
   b64: string;
 };
 
@@ -56,6 +64,10 @@ export type NnueModel = {
   /** hidden int8 output weights. */
   w2: Int8Array;
   checksum: number;
+  /** > 0 when the network predicts a correction added to the classical evaluation. */
+  residual: number;
+  /** Recommended/default NNUE blend stored in the model metadata (1 = pure NNUE). */
+  blend: number;
 };
 
 const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -102,24 +114,45 @@ function decodeBase64(b64: string): Uint8Array | null {
 export function decodeNnueModel(encoded: NnueEncodedModel): { model: NnueModel | null; error: string } {
   const meta = encoded.meta as Partial<NnueEncodedModel["meta"]> | undefined;
   if (!meta || typeof meta !== "object") return { model: null, error: "missing metadata" };
-  if (meta.version !== 1 && meta.version !== 2) return { model: null, error: "unsupported model version" };
+  if (meta.version !== 1 && meta.version !== 2 && meta.version !== 3) {
+    return { model: null, error: "unsupported model version" };
+  }
   const hidden = meta.hidden;
   if (typeof hidden !== "number" || !Number.isInteger(hidden) || hidden < 8 || hidden > NNUE_MAX_H) {
     return { model: null, error: "invalid hidden size" };
   }
   let buckets = 1;
   if (meta.version === 2) {
-    const b = meta.buckets;
-    if (b !== NNUE_BUCKET_COUNT) {
+    if (meta.buckets !== NNUE_BUCKET_COUNT) return { model: null, error: "invalid bucket count" };
+    buckets = meta.buckets;
+  } else if (meta.version === 3) {
+    if (meta.buckets !== NNUE_V3_BUCKETS[0] && meta.buckets !== NNUE_V3_BUCKETS[1]) {
       return { model: null, error: "invalid bucket count" };
     }
-    buckets = b;
+    buckets = meta.buckets;
   } else if (meta.buckets !== undefined && meta.buckets !== 1) {
     return { model: null, error: "invalid bucket count" };
   }
   if (typeof encoded.b64 !== "string") return { model: null, error: "missing weights" };
   if (typeof meta.checksum !== "number" || !Number.isInteger(meta.checksum)) {
     return { model: null, error: "missing checksum" };
+  }
+  const metaRec = meta as Record<string, unknown>;
+  const residualMeta = metaRec["residual"];
+  let residual = 0;
+  if (residualMeta !== undefined) {
+    if (typeof residualMeta !== "number" || !Number.isFinite(residualMeta) || residualMeta <= 0) {
+      return { model: null, error: "invalid residual scale" };
+    }
+    residual = residualMeta;
+  }
+  const blendMeta = metaRec["blend"];
+  let modelBlend = 1;
+  if (blendMeta !== undefined) {
+    if (typeof blendMeta !== "number" || !Number.isFinite(blendMeta) || blendMeta <= 0 || blendMeta > 1) {
+      return { model: null, error: "invalid blend weight" };
+    }
+    modelBlend = blendMeta;
   }
   const bytes = decodeBase64(encoded.b64);
   if (!bytes) return { model: null, error: "invalid base64 weights" };
@@ -139,6 +172,8 @@ export function decodeNnueModel(encoded: NnueEncodedModel): { model: NnueModel |
       w1,
       w2,
       checksum: meta.checksum >>> 0,
+      residual,
+      blend: modelBlend,
     },
     error: "",
   };
@@ -154,13 +189,19 @@ export function nnueFeature(perspective: number, piece: number, sq: number): num
 
 /**
  * Own-king bucket for a king on `kingSq` from `perspective`'s point of view.
- * 6 buckets: mirrored-file group (a/h and b/g files = 0, c/f = 1, d/e = 2)
- * times rank group (home two ranks = 0, further = 1).
+ *
+ * Default (6 buckets, version 2): mirrored-file group (a/h and b/g = 0,
+ * c/f = 1, d/e = 2) times rank group (home two ranks = 0, further = 1).
+ * Version 3: 16 buckets = 4 rank groups (ranks 0-1, 2-3, 4-5, 6-7 from the
+ * perspective's side) x 4 mirrored-file groups (a/h, b/g, c/f, d/e);
+ * 64 buckets = the exact king square from the perspective's side.
  */
-export function nnueKingBucket(kingSq: number, perspective: number): number {
+export function nnueKingBucket(kingSq: number, perspective: number, buckets: number = NNUE_BUCKET_COUNT): number {
   const rel = perspective === 0 ? kingSq : kingSq ^ 56;
+  if (buckets === 64) return rel;
   const file = rel & 7;
   const mirrorFile = file < 4 ? file : 7 - file;
+  if (buckets === 16) return (rel >> 4) * 4 + mirrorFile;
   const fileGroup = mirrorFile <= 1 ? 0 : mirrorFile === 2 ? 1 : 2;
   const rankGroup = rel >> 3 <= 1 ? 0 : 1;
   return rankGroup * 3 + fileGroup;
@@ -170,7 +211,7 @@ export function nnueKingBucket(kingSq: number, perspective: number): number {
 export function nnueKingBucketChanged(from: number, to: number, perspective: number): boolean {
   const m = getNnueModel();
   if (!m || m.buckets <= 1) return false;
-  return nnueKingBucket(from, perspective) !== nnueKingBucket(to, perspective);
+  return nnueKingBucket(from, perspective, m.buckets) !== nnueKingBucket(to, perspective, m.buckets);
 }
 
 /** Weight row index before the hidden layer: bucket * 768 + piece-square feature. */
@@ -181,7 +222,7 @@ export function nnueFeatureIndex(
   kingSq: number,
   buckets: number,
 ): number {
-  const bucket = buckets > 1 ? nnueKingBucket(kingSq, perspective) : 0;
+  const bucket = buckets > 1 ? nnueKingBucket(kingSq, perspective, buckets) : 0;
   return bucket * NNUE_INPUTS + nnueFeature(perspective, piece, sq);
 }
 
@@ -189,6 +230,9 @@ let model: NnueModel | null = null;
 let modelError = "";
 let modelLoaded = false;
 let enabled = false;
+// Blend weight of NNUE versus classical evaluation when NNUE is active:
+// 1 = pure NNUE (default), 0 = pure classical, between = linear mix.
+let blendWeight = 1;
 // Cached result of `enabled && model !== null` so hot paths can test one flag.
 let active = false;
 // Bumped whenever the active model or the enabled state changes. Boards record
@@ -200,6 +244,38 @@ export function nnueGeneration(): number {
   return accGeneration;
 }
 
+/* ------------------------- exact evaluation cache ------------------------ */
+// Direct-mapped cache of NNUE scores (3 MiB: two 32-bit keys and one 32-bit
+// score per entry). The NNUE score depends only on the position and the
+// active model, so entries are exact and are cleared when a model is installed.
+
+const NNUE_CACHE_BITS = 18;
+const NNUE_CACHE_MASK = (1 << NNUE_CACHE_BITS) - 1;
+const NNUE_CACHE_EMPTY = 0x7fffffff;
+const nnueCacheKeysLo = new Int32Array(1 << NNUE_CACHE_BITS);
+const nnueCacheKeysHi = new Int32Array(1 << NNUE_CACHE_BITS);
+const nnueCacheScores = new Int32Array(1 << NNUE_CACHE_BITS).fill(NNUE_CACHE_EMPTY);
+
+function clearNnueCache(): void {
+  nnueCacheScores.fill(NNUE_CACHE_EMPTY);
+}
+
+/** True when a cached NNUE score exists for this position (for tests). */
+export function nnueCacheHas(board: Board): boolean {
+  if (!getNnueModel()) return false;
+  const idx = board.hashLo & NNUE_CACHE_MASK;
+  return (
+    nnueCacheScores[idx] !== NNUE_CACHE_EMPTY &&
+    nnueCacheKeysLo[idx] === board.hashLo &&
+    nnueCacheKeysHi[idx] === board.hashHi
+  );
+}
+
+/** Drop all cached NNUE scores (called automatically when a model is installed). */
+export function nnueCacheClear(): void {
+  clearNnueCache();
+}
+
 /** Load (once) the bundled model. Invalid or missing data leaves model = null. */
 export function getNnueModel(): NnueModel | null {
   if (!modelLoaded) {
@@ -207,6 +283,7 @@ export function getNnueModel(): NnueModel | null {
     const res = decodeNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 });
     model = res.model;
     modelError = res.error;
+    if (model) blendWeight = model.blend;
     active = enabled && model !== null;
   }
   return model;
@@ -218,7 +295,10 @@ export function installNnueModel(encoded: NnueEncodedModel): boolean {
   modelLoaded = true;
   model = res.model;
   modelError = res.error;
+  // Installing a model applies its recommended blend (default 1 = pure NNUE).
+  blendWeight = model ? model.blend : 1;
   accGeneration++;
+  clearNnueCache();
   if (!model) enabled = false;
   active = enabled && model !== null;
   return model !== null;
@@ -240,6 +320,21 @@ export function nnueActive(): boolean {
   return active;
 }
 
+/** Set the NNUE/classical blend used by evaluate() while NNUE is active (1 = pure NNUE). */
+export function setNnueBlend(weight: number): void {
+  blendWeight = weight < 0 ? 0 : weight > 1 ? 1 : weight;
+}
+
+export function getNnueBlend(): number {
+  return blendWeight;
+}
+
+/** Size of one accumulator undo slot in Int16 values (2 * hidden), 0 without a model. */
+export function nnueSlotSize(): number {
+  const m = getNnueModel();
+  return m ? 2 * m.hidden : 0;
+}
+
 export function nnueStatus(): {
   enabled: boolean;
   active: boolean;
@@ -248,6 +343,10 @@ export function nnueStatus(): {
   hidden: number;
   version: number;
   buckets: number;
+  inputs: number;
+  weights: number;
+  blend: number;
+  residual: number;
   name: string;
 } {
   const m = getNnueModel();
@@ -259,6 +358,10 @@ export function nnueStatus(): {
     hidden: m?.hidden ?? 0,
     version: m?.version ?? 0,
     buckets: m?.buckets ?? 0,
+    inputs: m ? m.buckets * NNUE_INPUTS : 0,
+    weights: m ? m.w1.length + m.w2.length : 0,
+    blend: blendWeight,
+    residual: m?.residual ?? 0,
     name: m?.name ?? "",
   };
 }
@@ -266,7 +369,9 @@ export function nnueStatus(): {
 /**
  * Add or subtract one piece's contribution from both perspective accumulators.
  * `king0` and `king1` are the white and black king squares; each perspective
- * uses its own king's bucket (version 1 models use bucket 0).
+ * uses its own king's bucket (version 1 models use bucket 0). The accumulator
+ * stride is the model's hidden size: perspective 0 at [0, h), perspective 1 at
+ * [h, 2h).
  */
 export function addPieceToAcc(
   acc: Int16Array,
@@ -286,12 +391,12 @@ export function addPieceToAcc(
   if (sign > 0) {
     for (let j = 0; j < h; j++) {
       acc[j] = acc[j]! + w1[b0 + j]!;
-      acc[NNUE_MAX_H + j] = acc[NNUE_MAX_H + j]! + w1[b1 + j]!;
+      acc[h + j] = acc[h + j]! + w1[b1 + j]!;
     }
   } else {
     for (let j = 0; j < h; j++) {
       acc[j] = acc[j]! - w1[b0 + j]!;
-      acc[NNUE_MAX_H + j] = acc[NNUE_MAX_H + j]! - w1[b1 + j]!;
+      acc[h + j] = acc[h + j]! - w1[b1 + j]!;
     }
   }
 }
@@ -309,43 +414,45 @@ export function addPieceToPerspective(
   const h = m.hidden;
   const w1 = m.w1;
   const base = nnueFeatureIndex(perspective, piece, sq, ownKingSq, m.buckets) * h;
-  const off = perspective * NNUE_MAX_H;
+  const off = perspective * h;
   for (let j = 0; j < h; j++) acc[off + j] = acc[off + j]! + w1[base + j]!;
 }
 
-/** Copy both accumulators into an undo slot (slot stride is 2 * NNUE_MAX_H). */
+/** Copy both accumulators into an undo slot (slot stride is 2 * hidden). */
 export function nnueSaveAcc(acc: Int16Array, dst: Int16Array, slot: number): void {
-  if (!getNnueModel()) return;
-  // The accumulator area is fixed size and fits exactly in one undo slot.
-  dst.set(acc, slot * 2 * NNUE_MAX_H);
+  const m = getNnueModel();
+  if (!m) return;
+  const size = 2 * m.hidden;
+  const s = slot * size;
+  // A manual copy avoids allocating a subarray view on every move.
+  for (let i = 0; i < size; i++) dst[s + i] = acc[i]!;
 }
 
 /** Restore both accumulators from an undo slot. */
 export function nnueRestoreAcc(acc: Int16Array, src: Int16Array, slot: number): void {
   const m = getNnueModel();
   if (!m) return;
-  const s = slot * 2 * NNUE_MAX_H;
-  if (m.hidden === NNUE_MAX_H) {
-    acc.set(src.subarray(s, s + 2 * NNUE_MAX_H));
-    return;
-  }
-  const h = m.hidden;
-  for (let p = 0; p < 2; p++) {
-    const off = p * NNUE_MAX_H;
-    for (let j = 0; j < h; j++) acc[off + j] = src[s + off + j]!;
-  }
+  const size = 2 * m.hidden;
+  const s = slot * size;
+  for (let i = 0; i < size; i++) acc[i] = src[s + i]!;
 }
 
 /** Integer inference from the board's accumulators. Returns null without a model. */
 export function nnueEvaluate(board: Board): number | null {
   const m = getNnueModel();
   if (!m) return null;
+  const lo = board.hashLo;
+  const hi = board.hashHi;
+  const idx = lo & NNUE_CACHE_MASK;
+  if (nnueCacheScores[idx] !== NNUE_CACHE_EMPTY && nnueCacheKeysLo[idx] === lo && nnueCacheKeysHi[idx] === hi) {
+    return nnueCacheScores[idx]!;
+  }
   if (board.accGen !== accGeneration) board.refreshAcc();
   const h = m.hidden;
   const w2 = m.w2;
   const acc = board.acc;
-  const stmOff = board.side * NNUE_MAX_H;
-  const oppOff = (board.side ^ 1) * NNUE_MAX_H;
+  const stmOff = board.side * h;
+  const oppOff = (board.side ^ 1) * h;
   let out = 0;
   for (let j = 0; j < h; j++) {
     let a = acc[stmOff + j]!;
@@ -359,5 +466,9 @@ export function nnueEvaluate(board: Board): number | null {
   // out unit = QA * QB = 4096 per centipawn, so cp = out * 100 / 4096 = out * 25 / 1024.
   const scaled = out * 25;
   const cp = scaled >= 0 ? (scaled + 512) >> 10 : -((-scaled + 512) >> 10);
-  return cp > 32000 ? 32000 : cp < -32000 ? -32000 : cp;
+  const score = cp > 32000 ? 32000 : cp < -32000 ? -32000 : cp;
+  nnueCacheKeysLo[idx] = lo;
+  nnueCacheKeysHi[idx] = hi;
+  nnueCacheScores[idx] = score;
+  return score;
 }

@@ -20,6 +20,7 @@ import {
   nnueKingBucketChanged,
   nnueRestoreAcc,
   nnueSaveAcc,
+  nnueSlotSize,
 } from "./nnue";
 
 export const WHITE = 0;
@@ -361,7 +362,7 @@ export class Board {
     const m = getNnueModel();
     if (!m) return;
     const h = m.hidden;
-    const off = perspective * NNUE_MAX_H;
+    const off = perspective * h;
     for (let j = 0; j < h; j++) this.acc[off + j] = 0;
     const ownKing = this.kings[perspective]!;
     for (let sq = 0; sq < 64; sq++) {
@@ -381,7 +382,7 @@ export class Board {
     }
     let diff = 0;
     for (let p = 0; p < 2; p++) {
-      const off = p * NNUE_MAX_H;
+      const off = p * m.hidden;
       for (let j = 0; j < m.hidden; j++) {
         const d = Math.abs(this.acc[off + j]! - fresh[off + j]!);
         if (d > diff) diff = d;
@@ -911,8 +912,9 @@ export class Board {
     const undoIndex = this.histPly;
     if (nnueActive()) {
       if (this.accGen !== nnueGeneration()) this.refreshAcc();
-      if (!this.undoAcc) {
-        this.undoAcc = new Int16Array(MAX_HISTORY * 2 * NNUE_MAX_H);
+      const slotSize = nnueSlotSize();
+      if (!this.undoAcc || this.undoAcc.length !== MAX_HISTORY * slotSize) {
+        this.undoAcc = new Int16Array(MAX_HISTORY * slotSize);
         this.undoAccGen = new Int32Array(MAX_HISTORY);
       }
       nnueSaveAcc(this.acc, this.undoAcc, undoIndex);
