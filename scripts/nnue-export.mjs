@@ -6,10 +6,10 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  NNUE_INPUTS,
   canonicalModelName,
   encodeModel,
   forwardInt,
+  nnueInputs,
   quantize,
   renderWeightsModule,
 } from "./nnue-core.mjs";
@@ -24,16 +24,22 @@ const out = String(arg("out", "src/lib/horizon/nnue_weights.ts"));
 const config = JSON.parse(readFileSync(join(runDir, "config.json"), "utf8"));
 const meta = JSON.parse(readFileSync(join(runDir, "metrics.json"), "utf8"));
 const hidden = config.hidden;
+const buckets = config.buckets ?? 1;
 // Canonicalize legacy pre-rename checkpoint names (hs-nnue-*) to horizon-nnue-*.
 const name = canonicalModelName(String(arg("name", config.name || `horizon-nnue-v1-h${hidden}`)));
 const raw = readFileSync(join(runDir, "checkpoint.bin"));
 const floats = new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4);
-const P1 = NNUE_INPUTS * hidden;
-if (floats.length !== P1 + hidden) throw new Error(`checkpoint size mismatch: ${floats.length} vs ${P1 + hidden}`);
+const P1 = nnueInputs(buckets) * hidden;
+// Checkpoint layouts: legacy [w1, w2] or current [w1, w2, bias] (float32).
+const hasBiasSection = floats.length === P1 + 2 * hidden;
+if (floats.length !== P1 + hidden && !hasBiasSection) {
+  throw new Error(`checkpoint size mismatch: ${floats.length} vs ${P1 + hidden} or ${P1 + 2 * hidden}`);
+}
 const w1f = floats.subarray(0, P1);
-const w2f = floats.subarray(P1);
-const q = quantize(w1f, w2f, hidden);
-const encoded = encodeModel({ w1q: q.w1q, w2q: q.w2q, hidden, name });
+const w2f = floats.subarray(P1, P1 + hidden);
+const biasf = hasBiasSection ? floats.subarray(P1 + hidden, P1 + 2 * hidden) : null;
+const q = quantize(w1f, w2f, hidden, biasf);
+const encoded = encodeModel({ w1q: q.w1q, w2q: q.w2q, biasq: q.biasq, hidden, buckets, name });
 
 // Re-measure integer validation RMSE on the stored validation split.
 let rmse = null;
@@ -47,7 +53,7 @@ try {
   let sum = 0;
   for (const line of lines) {
     const rec = JSON.parse(line);
-    const pred = forwardInt(rec.fen, undefined, q.w1q, q.w2q, hidden);
+    const pred = forwardInt(rec.fen, undefined, q.w1q, q.w2q, hidden, buckets, q.biasq);
     const err = pred - rec.cp;
     sumSq += err * err;
     sumAbs += Math.abs(err);
@@ -61,12 +67,14 @@ try {
   /* validation split is optional */
 }
 
-const note = `Exported by scripts/nnue-export.mjs from ${runDir} | ${name} | hidden=${hidden}` +
+const note = `Exported by scripts/nnue-export.mjs from ${runDir} | ${name} | hidden=${hidden} buckets=${buckets} bias=${biasf ? 1 : 0}` +
   (rmse !== null ? ` | int val RMSE=${rmse.toFixed(2)} MAE=${mae.toFixed(2)} bias=${bias.toFixed(2)} cp (n=${nVal})` : "");
 writeFileSync(out, renderWeightsModule(encoded, note));
 const report = {
   name,
   hidden,
+  buckets,
+  bias: biasf !== null,
   source: runDir,
   out,
   trainBest: { floatValRmse: meta.floatVal?.rmse, intValRmse: meta.intVal?.rmse, bestEpoch: meta.bestEpoch },

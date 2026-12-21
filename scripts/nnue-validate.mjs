@@ -19,6 +19,7 @@ import {
   getNnueModel,
   installNnueModel,
   nnueActive,
+  nnueChecksum,
   nnueStatus,
   setNnueEnabled,
 } from "../src/lib/horizon/nnue.ts";
@@ -53,7 +54,7 @@ check("bundled model is not the empty placeholder", NNUE_MODEL_B64.length > 0, `
   const flipped = (b64[10] === "A" ? "B" : "A") + b64.slice(1);
   const badChecksum = decodeNnueModel({ meta: NNUE_MODEL_META, b64: flipped });
   check("corrupted weights rejected", badChecksum.model === null && badChecksum.error.length > 0, badChecksum.error);
-  const badVersion = decodeNnueModel({ meta: { ...NNUE_MODEL_META, version: 2 }, b64 });
+  const badVersion = decodeNnueModel({ meta: { ...NNUE_MODEL_META, version: 99 }, b64 });
   check("wrong version rejected", badVersion.model === null, badVersion.error);
   const badHidden = decodeNnueModel({ meta: { ...NNUE_MODEL_META, hidden: NNUE_MODEL_META.hidden + 1 }, b64 });
   check("wrong hidden size rejected", badHidden.model === null, badHidden.error);
@@ -61,6 +62,20 @@ check("bundled model is not the empty placeholder", NNUE_MODEL_B64.length > 0, `
   check("invalid base64 rejected", badB64.model === null, badB64.error);
   const truncated = decodeNnueModel({ meta: NNUE_MODEL_META, b64: b64.slice(0, b64.length - 8) + "====" });
   check("truncated weights rejected", truncated.model === null, truncated.error);
+  // Legacy v1 layout (768 absolute features, no buckets/bias) must still decode.
+  {
+    const bytes = new Uint8Array(768 * 8 + 8);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 37 + 11) & 0xff;
+    const v1 = decodeNnueModel({
+      meta: { version: 1, name: "horizon-nnue-v1-legacy-test", hidden: 8, checksum: nnueChecksum(bytes) },
+      b64: Buffer.from(bytes).toString("base64"),
+    });
+    check(
+      "legacy v1 model decodes (buckets=1, no bias)",
+      v1.model !== null && v1.model.buckets === 1 && v1.model.bias === null && v1.model.w1.length === 768 * 8,
+      v1.error,
+    );
+  }
 }
 
 /* 2-4. Inference and accumulators ----------------------------------- */
@@ -100,7 +115,7 @@ for (const fen of allFens) {
   const board = new Board(fen);
   board.refreshAcc();
   const runtime = evaluate(board); // NNUE is active
-  const ref = forwardInt(fen, undefined, model.w1, model.w2, h);
+  const ref = forwardInt(fen, undefined, model.w1, model.w2, h, model.buckets, model.bias);
   compared++;
   if (runtime !== ref) mismatch++;
 }

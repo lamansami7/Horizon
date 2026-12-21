@@ -18,24 +18,45 @@ export function makeRng(seed) {
   };
 }
 
-export function featureIndex(perspective, piece, sq) {
+/**
+ * King bucket for a perspective-relative king square. Mirrors kingBucket in
+ * src/lib/horizon/nnue.ts exactly (mirrored file/rank zones).
+ */
+export function kingBucket(relKingSq, buckets) {
+  if (buckets <= 1) return 0;
+  const f = relKingSq & 7;
+  const r = relKingSq >> 3;
+  const mf = f < 4 ? f : 7 - f;
+  const mr = r < 4 ? r : 7 - r;
+  if (buckets === 8) return (mf << 1) | (mr >= 2 ? 1 : 0);
+  return (mf << 2) | mr;
+}
+
+/** Total feature count for a bucket count (768 absolute features per bucket). */
+export function nnueInputs(buckets) {
+  return NNUE_INPUTS * buckets;
+}
+
+export function featureIndex(perspective, piece, sq, bucket = 0) {
   const type = piece & 7; // 1..6
   const color = piece >> 3; // 0 = white, 1 = black
   const rel = perspective === 0 ? sq : sq ^ 56;
-  return (((type - 1) << 1) | (color ^ perspective)) * 64 + rel;
+  return bucket * NNUE_INPUTS + (((type - 1) << 1) | (color ^ perspective)) * 64 + rel;
 }
 
 /**
  * Parse a FEN and return the active features for both perspectives.
- * f0 = white perspective, f1 = black perspective (each 768 inputs, 32 active max).
+ * f0 = white perspective, f1 = black perspective (32 active max).
+ * Feature indices include each perspective's king bucket (own king zone):
+ * bucket0 from the white king's square, bucket1 from the black king's
+ * perspective-relative square — mirroring nnueKingBuckets at runtime.
  */
-export function featuresFromFen(fen) {
+export function featuresFromFen(fen, buckets = 1) {
   const parts = fen.trim().split(/\s+/);
   const rows = (parts[0] ?? "").split("/");
   if (rows.length !== 8) throw new Error("invalid FEN: " + fen);
-  const f0 = new Int32Array(32);
-  const f1 = new Int32Array(32);
-  let n = 0;
+  const pieces = [];
+  const kings = [0, 0];
   for (let r = 0; r < 8; r++) {
     let file = 0;
     const rank = 7 - r;
@@ -48,24 +69,32 @@ export function featuresFromFen(fen) {
       const type = "pnbrqk".indexOf(lower) + 1;
       if (type < 1 || file > 7) throw new Error("invalid FEN: " + fen);
       const color = ch === lower ? 1 : 0; // lowercase = black
-      const piece = color * 8 + type;
       const sq = rank * 8 + file;
-      f0[n] = featureIndex(0, piece, sq);
-      f1[n] = featureIndex(1, piece, sq);
-      n++;
+      pieces.push([color * 8 + type, sq]);
+      if (type === 6) kings[color] = sq;
       file++;
     }
     if (file !== 8) throw new Error("invalid FEN: " + fen);
   }
-  return { whiteToMove: parts[1] !== "b", n, f0, f1 };
+  const b0 = kingBucket(kings[0], buckets);
+  const b1 = kingBucket(kings[1] ^ 56, buckets);
+  const f0 = new Int32Array(32);
+  const f1 = new Int32Array(32);
+  let n = 0;
+  for (const [piece, sq] of pieces) {
+    f0[n] = featureIndex(0, piece, sq, b0);
+    f1[n] = featureIndex(1, piece, sq, b1);
+    n++;
+  }
+  return { whiteToMove: parts[1] !== "b", n, f0, f1, buckets: [b0, b1], kings };
 }
 
 export function clampAct(x) {
   return x <= 0 ? 0 : x >= 2 ? 2 : x;
 }
 
-/** Integer forward pass over packed features; mirrors src/lib/horizon/nnue.ts (centipawns). */
-export function forwardIntFeatures(fStm, fOpp, base, cnt, w1q, w2q, h) {
+/** Integer forward pass over packed features; mirrors src/lib/horizon/nnue.ts (centipawns). biasq (optional) is QA-scaled like the runtime bias. */
+export function forwardIntFeatures(fStm, fOpp, base, cnt, w1q, w2q, h, biasq = null) {
   let outStm = 0;
   let outOpp = 0;
   for (let j = 0; j < h; j++) {
@@ -74,6 +103,10 @@ export function forwardIntFeatures(fStm, fOpp, base, cnt, w1q, w2q, h) {
     for (let k = 0; k < cnt; k++) {
       a += w1q[fStm[base + k] * h + j];
       b += w1q[fOpp[base + k] * h + j];
+    }
+    if (biasq) {
+      a += biasq[j];
+      b += biasq[j];
     }
     if (a < 0) a = 0;
     else if (a > NNUE_CLAMP) a = NNUE_CLAMP;
@@ -86,16 +119,21 @@ export function forwardIntFeatures(fStm, fOpp, base, cnt, w1q, w2q, h) {
   return scaled >= 0 ? (scaled + 512) >> 10 : -((-scaled + 512) >> 10);
 }
 
-/** Integer inference from a FEN (or parsed features). */
-export function forwardInt(fen, whiteToMove, w1q, w2q, h) {
-  const fs = typeof fen === "string" ? featuresFromFen(fen) : fen;
+/** Integer inference from a FEN (or parsed features). buckets/biasq mirror the encoded model. */
+export function forwardInt(fen, whiteToMove, w1q, w2q, h, buckets = 1, biasq = null) {
+  const fs = typeof fen === "string" ? featuresFromFen(fen, buckets) : fen;
   const side = whiteToMove ?? fs.whiteToMove;
-  return forwardIntFeatures(side ? fs.f0 : fs.f1, side ? fs.f1 : fs.f0, 0, fs.n, w1q, w2q, h);
+  return forwardIntFeatures(side ? fs.f0 : fs.f1, side ? fs.f1 : fs.f0, 0, fs.n, w1q, w2q, h, biasq);
 }
 
-/** Quantize float weights (w2 is in centipawn units) into int8 arrays. */
-export function quantize(w1f, w2f, h) {
-  const w1q = new Int8Array(NNUE_INPUTS * h);
+/**
+ * Quantize float weights (w2 is in centipawn units) into int8 arrays.
+ * w1f length defines the input count (NNUE_INPUTS * buckets), so this works
+ * for both v1 (768) and bucketed v2 models. biasf (optional, float accumulator
+ * units) is quantized at QA scale like w1.
+ */
+export function quantize(w1f, w2f, h, biasf = null) {
+  const w1q = new Int8Array(w1f.length);
   const w2q = new Int8Array(h);
   let clipped1 = 0;
   let clipped2 = 0;
@@ -129,7 +167,23 @@ export function quantize(w1f, w2f, h) {
     const av = Math.abs(w2f[j]);
     if (av > maxAbs2) maxAbs2 = av;
   }
-  return { w1q, w2q, clipped1, clipped2, maxAbs1, maxAbs2 };
+  let biasq = null;
+  let clippedBias = 0;
+  if (biasf) {
+    biasq = new Int8Array(h);
+    for (let j = 0; j < h; j++) {
+      let v = Math.round(biasf[j] * NNUE_QA);
+      if (v > 127) {
+        v = 127;
+        clippedBias++;
+      } else if (v < -127) {
+        v = -127;
+        clippedBias++;
+      }
+      biasq[j] = v;
+    }
+  }
+  return { w1q, w2q, biasq, clipped1, clipped2, clippedBias, maxAbs1, maxAbs2 };
 }
 
 /** FNV-1a 32-bit checksum (matches nnueChecksum in src/lib/horizon/nnue.ts). */
@@ -168,13 +222,26 @@ export function canonicalModelName(name) {
   return name.startsWith("hs-nnue") ? "horizon-nnue" + name.slice("hs-nnue".length) : name;
 }
 
-/** Encode quantized int8 weights into the bundled model format. */
-export function encodeModel({ w1q, w2q, hidden, name }) {
-  const bytes = new Uint8Array(w1q.length + w2q.length);
+/**
+ * Encode quantized int8 weights into the bundled model format.
+ * Layouts (must match decodeNnueModel in src/lib/horizon/nnue.ts):
+ *   v1: [w1, w2]                                  (buckets=1, no bias; legacy)
+ *   v2: [w1, w2, bias]                            (buckets>=1, bias bytes present)
+ * v2 is emitted when buckets > 1 or a bias array is supplied.
+ */
+export function encodeModel({ w1q, w2q, biasq = null, hidden, buckets = 1, name }) {
+  const isV2 = buckets > 1 || biasq !== null;
+  const biasBytes = isV2 ? (biasq ?? new Int8Array(hidden)) : null;
+  const bytes = new Uint8Array(w1q.length + w2q.length + (biasBytes ? biasBytes.length : 0));
   bytes.set(new Uint8Array(w1q.buffer, w1q.byteOffset, w1q.length), 0);
   bytes.set(new Uint8Array(w2q.buffer, w2q.byteOffset, w2q.length), w1q.length);
+  if (biasBytes) {
+    bytes.set(new Uint8Array(biasBytes.buffer, biasBytes.byteOffset, biasBytes.length), w1q.length + w2q.length);
+  }
   const sum = checksum(bytes);
-  const meta = { version: 1, name: canonicalModelName(name), hidden, checksum: sum };
+  const meta = isV2
+    ? { version: 2, name: canonicalModelName(name), hidden, buckets, checksum: sum }
+    : { version: 1, name: canonicalModelName(name), hidden, checksum: sum };
   return { meta, b64: base64Encode(bytes) };
 }
 
@@ -184,7 +251,13 @@ export function renderWeightsModule({ meta, b64 }, note) {
     "// Bundled NNUE model for Horizon. Generated by scripts/nnue-train.mjs; do not edit by hand.\n" +
     (note ? `// ${note}\n` : "") +
     "export const NNUE_MODEL_META = " +
-    JSON.stringify({ version: meta.version, name: meta.name, hidden: meta.hidden, checksum: meta.checksum }, null, 2) +
+    JSON.stringify(
+      meta.version === 2
+        ? { version: meta.version, name: meta.name, hidden: meta.hidden, buckets: meta.buckets, checksum: meta.checksum }
+        : { version: meta.version, name: meta.name, hidden: meta.hidden, checksum: meta.checksum },
+      null,
+      2,
+    ) +
     " as const;\n\n" +
     'export const NNUE_MODEL_B64 = "' +
     b64 +

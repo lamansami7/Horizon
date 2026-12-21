@@ -20,7 +20,6 @@
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  NNUE_INPUTS,
   NNUE_QA,
   NNUE_QB,
   canonicalModelName,
@@ -29,6 +28,7 @@ import {
   featuresFromFen,
   forwardIntFeatures,
   makeRng,
+  nnueInputs,
   quantize,
   renderWeightsModule,
 } from "./nnue-core.mjs";
@@ -52,8 +52,11 @@ const seed = Number(arg("seed", 1));
 const valFrac = Number(arg("val-frac", 0.1));
 const scoreCap = Number(arg("score-cap", 1500));
 const maxSamples = Number(arg("max-samples", 0));
+const buckets = Number(arg("buckets", 1)); // king-bucket count: 1 (absolute), 8 or 16
+const useBias = Number(arg("bias", 1)) !== 0; // learned hidden-layer bias (needs v2 encoding)
 // Canonicalize legacy pre-rename names (hs-nnue-*) to horizon-nnue-*.
 const name = canonicalModelName(String(arg("name", "horizon-nnue-v1")));
+if (![1, 8, 16].includes(buckets)) throw new Error("buckets must be 1, 8 or 16");
 const outDir = String(arg("out-dir", ".anchors/nnue-v2/run"));
 const exportPath = String(arg("export", ""));
 
@@ -92,7 +95,7 @@ const readSamples = (files) => {
         continue;
       }
       try {
-        const fs = featuresFromFen(rec.fen);
+        const fs = featuresFromFen(rec.fen, buckets);
         const side = rec.fen.trim().split(/\s+/)[1] !== "b";
         out.push({
           fen: rec.fen,
@@ -178,7 +181,7 @@ const writeSplit = (path, arr) => {
 };
 writeSplit(join(outDir, "train.jsonl"), trainAll);
 writeSplit(join(outDir, "val.jsonl"), valAll);
-const config = { hidden, epochs, batchSize, lr0, seed, valFrac, scoreCap, maxSamples, name, dataFiles };
+const config = { hidden, buckets, bias: useBias, epochs, batchSize, lr0, seed, valFrac, scoreCap, maxSamples, name, dataFiles };
 writeFileSync(join(outDir, "config.json"), JSON.stringify(config, null, 2));
 
 /* --------------------------- dataset to arrays -------------------------- */
@@ -223,15 +226,17 @@ function gauss() {
   return r * Math.cos(2 * Math.PI * v);
 }
 
-const P1 = NNUE_INPUTS * hidden;
+const P1 = nnueInputs(buckets) * hidden;
 const P2 = hidden;
 const w1 = new Float32Array(P1);
 const w2 = new Float32Array(P2);
+const biasf = new Float32Array(P2); // hidden bias in float accumulator units (starts at 0)
 const initW1 = Number(arg("init-w1", 0.06));
 const initW2 = Number(arg("init-w2", 0.5));
 // Keep float weights inside the range int8 quantization can represent (with margin).
 const W1_LIMIT = (127 / NNUE_QA) * 0.985;
 const W2_LIMIT = (127 / NNUE_QB) * 100 * 0.985;
+const BIAS_LIMIT = (127 / NNUE_QA) * 0.985;
 for (let i = 0; i < P1; i++) w1[i] = gauss() * initW1;
 for (let j = 0; j < P2; j++) w2[j] = gauss() * initW2;
 
@@ -239,17 +244,20 @@ for (let j = 0; j < P2; j++) w2[j] = gauss() * initW2;
 
 const g1 = new Float32Array(P1);
 const g2 = new Float32Array(P2);
+const gb = new Float32Array(P2);
 const m1 = new Float32Array(P1);
 const v1 = new Float32Array(P1);
 const m2 = new Float32Array(P2);
 const v2 = new Float32Array(P2);
+const mb = new Float32Array(P2);
+const vb = new Float32Array(P2);
 const beta1 = 0.9;
 const beta2 = 0.999;
 const eps = 1e-8;
 const wd = 1e-5;
 let adamT = 0;
 
-function evaluateSplit(ds, useInt, w1q, w2q) {
+function evaluateSplit(ds, useInt, w1q, w2q, biasq = null) {
   let sumSq = 0;
   let sumAbs = 0;
   let sumErr = 0;
@@ -266,6 +274,7 @@ function evaluateSplit(ds, useInt, w1q, w2q) {
         w1q,
         w2q,
         hidden,
+        biasq,
       );
     } else {
       const base = i * 32;
@@ -285,6 +294,10 @@ function evaluateSplit(ds, useInt, w1q, w2q) {
             b += w1[ds.f0[base + k] * hidden + j];
           }
         }
+        if (useBias) {
+          a += biasf[j];
+          b += biasf[j];
+        }
         yStm += w2[j] * clampAct(a);
         yOpp += w2[j] * clampAct(b);
       }
@@ -299,10 +312,12 @@ function evaluateSplit(ds, useInt, w1q, w2q) {
 }
 
 appendFileSync(join(outDir, "history.jsonl"), "");
+// Checkpoint selection uses the *integer* validation RMSE (what ships), not float.
 let bestRmse = Infinity;
 let bestEpoch = 0;
 let bestW1 = null;
 let bestW2 = null;
+let bestBias = null;
 const history = [];
 const started = Date.now();
 const order = new Int32Array(train.n);
@@ -327,6 +342,7 @@ for (let epoch = 1; epoch <= epochs; epoch++) {
     const bs = end - b;
     g1.fill(0);
     g2.fill(0);
+    gb.fill(0);
     for (let bi = b; bi < end; bi++) {
       const i = order[bi];
       const base = i * 32;
@@ -350,22 +366,27 @@ for (let epoch = 1; epoch <= epochs; epoch++) {
       }
       let y = 0;
       for (let j = 0; j < hidden; j++) {
-        y += w2[j] * (clampAct(aStm[j]) - clampAct(aOpp[j]));
+        const bj = useBias ? biasf[j] : 0;
+        y += w2[j] * (clampAct(aStm[j] + bj) - clampAct(aOpp[j] + bj));
       }
       const err = y - target;
       // Backward: dL/dy = err (using sum-of-squares/2 loss per sample).
       for (let j = 0; j < hidden; j++) {
-        const as = aStm[j];
-        const ao = aOpp[j];
+        const bj = useBias ? biasf[j] : 0;
+        const as = aStm[j] + bj;
+        const ao = aOpp[j] + bj;
         const actStm = as <= 0 ? 0 : as >= 2 ? 2 : as;
         const actOpp = ao <= 0 ? 0 : ao >= 2 ? 2 : ao;
         const wj = w2[j];
         g2[j] += err * (actStm - actOpp);
-        if (as > 0 && as < 2) {
+        const gateS = as > 0 && as < 2;
+        const gateO = ao > 0 && ao < 2;
+        if (useBias) gb[j] += err * wj * ((gateS ? 1 : 0) - (gateO ? 1 : 0));
+        if (gateS) {
           const d = err * wj;
           for (let k = 0; k < cnt; k++) g1[fStm[base + k] * hidden + j] += d;
         }
-        if (ao > 0 && ao < 2) {
+        if (gateO) {
           const d = -err * wj;
           for (let k = 0; k < cnt; k++) g1[fOpp[base + k] * hidden + j] += d;
         }
@@ -386,6 +407,7 @@ for (let epoch = 1; epoch <= epochs; epoch++) {
     };
     for (let i = 0; i < P1; i++) step(w1, g1, m1, v1, i, wd);
     for (let j = 0; j < P2; j++) step(w2, g2, m2, v2, j, wd);
+    if (useBias) for (let j = 0; j < P2; j++) step(biasf, gb, mb, vb, j, 0);
     // Project onto the range that int8 quantization can represent exactly.
     for (let i = 0; i < P1; i++) {
       if (w1[i] > W1_LIMIT) w1[i] = W1_LIMIT;
@@ -394,24 +416,31 @@ for (let epoch = 1; epoch <= epochs; epoch++) {
     for (let j = 0; j < P2; j++) {
       if (w2[j] > W2_LIMIT) w2[j] = W2_LIMIT;
       else if (w2[j] < -W2_LIMIT) w2[j] = -W2_LIMIT;
+      if (biasf[j] > BIAS_LIMIT) biasf[j] = BIAS_LIMIT;
+      else if (biasf[j] < -BIAS_LIMIT) biasf[j] = -BIAS_LIMIT;
     }
   }
   const tr = evaluateSplit(train, false);
   const va = evaluateSplit(val, false);
-  const improved = va.rmse < bestRmse;
+  const curQuant = quantize(w1, w2, hidden, useBias ? biasf : null);
+  const vaInt = evaluateSplit(val, true, curQuant.w1q, curQuant.w2q, curQuant.biasq);
+  const improved = vaInt.rmse < bestRmse;
   if (improved) {
-    bestRmse = va.rmse;
+    bestRmse = vaInt.rmse;
     bestEpoch = epoch;
     bestW1 = w1.slice();
     bestW2 = w2.slice();
-    const buf = new ArrayBuffer((P1 + P2) * 4);
+    bestBias = biasf.slice();
+    // Checkpoint layout: [w1 (P1), w2 (P2), bias (P2)] float32. nnue-export.mjs reads this.
+    const buf = new ArrayBuffer((P1 + 2 * P2) * 4);
     const view = new Float32Array(buf);
     view.set(bestW1, 0);
     view.set(bestW2, P1);
+    view.set(bestBias, P1 + P2);
     writeFileSync(join(outDir, "checkpoint.bin"), new Uint8Array(buf));
     writeFileSync(
       join(outDir, "checkpoint.json"),
-      JSON.stringify({ epoch, bestEpoch, bestValRmse: bestRmse, hidden, lr, config }, null, 2),
+      JSON.stringify({ epoch, bestEpoch, bestIntValRmse: bestRmse, bestFloatValRmse: va.rmse, hidden, buckets, bias: useBias, lr, config }, null, 2),
     );
   }
   const rec = {
@@ -423,6 +452,9 @@ for (let epoch = 1; epoch <= epochs; epoch++) {
     valLoss: Number((va.rmse * va.rmse).toFixed(1)),
     valMae: Number(va.mae.toFixed(2)),
     valBias: Number(va.bias.toFixed(2)),
+    valIntRmse: Number(vaInt.rmse.toFixed(2)),
+    valIntMae: Number(vaInt.mae.toFixed(2)),
+    valIntBias: Number(vaInt.bias.toFixed(2)),
     bestValRmse: Number(bestRmse.toFixed(2)),
     bestEpoch,
     seconds: Number(((Date.now() - started) / 1000).toFixed(1)),
@@ -430,8 +462,8 @@ for (let epoch = 1; epoch <= epochs; epoch++) {
   history.push(rec);
   appendFileSync(join(outDir, "history.jsonl"), JSON.stringify(rec) + "\n");
   log(
-    `epoch ${String(epoch).padStart(2)}/${epochs} lr=${rec.lr} trainRMSE=${rec.trainRmse} valRMSE=${rec.valRmse} ` +
-      `valMAE=${rec.valMae} valBias=${rec.valBias} best=${rec.bestValRmse}@${bestEpoch}${improved ? " *" : ""}`,
+    `epoch ${String(epoch).padStart(2)}/${epochs} lr=${rec.lr} trainRMSE=${rec.trainRmse} valRMSE=${rec.valRmse} valIntRMSE=${rec.valIntRmse} ` +
+      `valMAE=${rec.valMae} valBias=${rec.valBias} bestInt=${rec.bestValRmse}@${bestEpoch}${improved ? " *" : ""}`,
   );
 }
 
@@ -439,27 +471,86 @@ for (let epoch = 1; epoch <= epochs; epoch++) {
 
 for (let i = 0; i < P1; i++) w1[i] = bestW1[i];
 for (let j = 0; j < P2; j++) w2[j] = bestW2[j];
-const quant = quantize(w1, w2, hidden);
+for (let j = 0; j < P2; j++) biasf[j] = bestBias[j];
+const quant = quantize(w1, w2, hidden, useBias ? biasf : null);
 const valFloat = evaluateSplit(val, false);
-const valInt = evaluateSplit(val, true, quant.w1q, quant.w2q);
-const encoded = encodeModel({ w1q: quant.w1q, w2q: quant.w2q, hidden, name });
+const valInt = evaluateSplit(val, true, quant.w1q, quant.w2q, quant.biasq);
+const encoded = encodeModel({ w1q: quant.w1q, w2q: quant.w2q, biasq: quant.biasq, hidden, buckets, name });
+
+// Integer-model error breakdown on the validation split, grouped by piece
+// count (game-phase proxy): early >= 27 pieces, middlegame 18..26, endgame < 18.
+function breakdownByPhase(ds) {
+  const groups = { early: [], middlegame: [], endgame: [] };
+  const n = Math.min(ds.n, 12000);
+  for (let i = 0; i < n; i++) {
+    const cnt = ds.count[i];
+    const g = cnt >= 27 ? groups.early : cnt >= 18 ? groups.middlegame : groups.endgame;
+    g.push(i);
+  }
+  const out = {};
+  for (const [key, idxs] of Object.entries(groups)) {
+    if (!idxs.length) {
+      out[key] = null;
+      continue;
+    }
+    let sumSq = 0, sumAbs = 0, sumErr = 0;
+    for (const i of idxs) {
+      const stmW = ds.whiteToMove[i] !== 0;
+      const pred = forwardIntFeatures(
+        stmW ? ds.f0 : ds.f1, stmW ? ds.f1 : ds.f0, i * 32, ds.count[i],
+        quant.w1q, quant.w2q, hidden, quant.biasq,
+      );
+      const err = pred - ds.labels[i];
+      sumSq += err * err;
+      sumAbs += Math.abs(err);
+      sumErr += err;
+    }
+    out[key] = {
+      n: idxs.length,
+      rmse: Number(Math.sqrt(sumSq / idxs.length).toFixed(2)),
+      mae: Number((sumAbs / idxs.length).toFixed(2)),
+      bias: Number((sumErr / idxs.length).toFixed(2)),
+    };
+  }
+  return out;
+}
+const valByPhase = breakdownByPhase(val);
+
+// Optional untouched holdout: reported only, never used for checkpoint
+// selection (selection uses the validation split above). Generated with a
+// different seed/game range and held out from the start.
+const holdoutFile = String(arg("holdout", ""));
+let holdoutMetrics = null;
+if (holdoutFile) {
+  const holdRaw = readSamples([holdoutFile]);
+  const holdPack = pack(holdRaw.samples);
+  const holdInt = evaluateSplit(holdPack, true, quant.w1q, quant.w2q, quant.biasq);
+  holdoutMetrics = { file: holdoutFile, n: holdPack.n, intVal: holdInt, intValByPhase: breakdownByPhase(holdPack) };
+  log(`holdout n=${holdPack.n} intRMSE=${holdInt.rmse.toFixed(2)} intMAE=${holdInt.mae.toFixed(2)} intBias=${holdInt.bias.toFixed(2)}`);
+}
+
 const metrics = {
   name,
   hidden,
+  buckets,
+  bias: useBias,
+  holdout: holdoutMetrics,
   bestEpoch,
   epochs,
   config,
   samples: { train: train.n, val: val.n },
   floatVal: valFloat,
   intVal: valInt,
+  intValByPhase: valByPhase,
   quantization: {
     clippedW1: quant.clipped1,
     clippedW2: quant.clipped2,
+    clippedBias: quant.clippedBias,
     maxAbsW1: Number(quant.maxAbs1.toFixed(4)),
     maxAbsW2: Number(quant.maxAbs2.toFixed(3)),
   },
   model: { ...encoded.meta, bytes: encoded.b64.length },
-  history: history.map((h) => ({ epoch: h.epoch, valRmse: h.valRmse, trainRmse: h.trainRmse })),
+  history: history.map((h) => ({ epoch: h.epoch, valRmse: h.valRmse, valIntRmse: h.valIntRmse, trainRmse: h.trainRmse })),
   elapsedSeconds: Number(((Date.now() - started) / 1000).toFixed(1)),
 };
 writeFileSync(join(outDir, "metrics.json"), JSON.stringify(metrics, null, 2));
