@@ -11,6 +11,7 @@ import {
 } from "./eval";
 import {
   decodeNnueModel,
+  getNnueBlend,
   getNnueModel,
   installNnueModel,
   nnueActive,
@@ -908,9 +909,16 @@ describe("Horizon search", () => {
 });
 
 describe("Horizon Web Worker protocol", () => {
-  it("answers ping and search messages with the expected replies", async () => {
-    const posted: { id: number; type: string; result?: { bestMove: string; candidates: unknown[] } }[] = [];
-    const fakeScope: Record<string, unknown> = { postMessage: (msg: (typeof posted)[number]) => posted.push(msg) };
+  type Posted = {
+    id: number;
+    type: string;
+    status?: { name: string; nnue: { available: boolean; name: string; hidden: number; buckets: number } };
+    result?: { bestMove: string; candidates: unknown[]; depth: number; nodes: number };
+    message?: string;
+  };
+  it("answers ping and search messages with status, NNUE options and error handling", async () => {
+    const posted: Posted[] = [];
+    const fakeScope: Record<string, unknown> = { postMessage: (msg: Posted) => posted.push(msg) };
     (globalThis as Record<string, unknown>)["self"] = fakeScope;
     try {
       await import("./worker");
@@ -918,6 +926,14 @@ describe("Horizon Web Worker protocol", () => {
       const onmessage = fakeScope["onmessage"] as (event: { data: unknown }) => void;
       onmessage({ data: { id: 7, type: "ping" } });
       expect(posted[0]).toMatchObject({ id: 7, type: "ready" });
+      expect(posted[0]?.status?.name).toBe("Horizon");
+      expect(posted[0]?.status?.nnue).toMatchObject({
+        available: true,
+        name: "hs-nnue-v4-static-b6-h32",
+        hidden: 32,
+        buckets: 6,
+      });
+
       onmessage({
         data: {
           id: 8,
@@ -929,7 +945,39 @@ describe("Horizon Web Worker protocol", () => {
       const result = posted.find((m) => m.id === 8 && m.type === "result");
       expect(result?.result?.bestMove).toBe("a1a8");
       expect(result?.result?.candidates.length).toBeGreaterThan(0);
+      // The default search leaves classical evaluation in place.
+      expect(nnueActive()).toBe(false);
+
+      // NNUE mode is available through the worker options without changing search logic.
+      onmessage({
+        data: {
+          id: 9,
+          type: "search",
+          fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+          options: { movetime: 200, depth: 2, multipv: 1, nnue: true, nnueBlend: 0.5 },
+        },
+      });
+      const nnueResult = posted.find((m) => m.id === 9 && m.type === "result");
+      expect(nnueResult?.result?.bestMove).toMatch(/^[a-h][1-8][a-h][1-8]/);
+      expect(nnueActive()).toBe(true);
+      expect(getNnueBlend()).toBe(0.5);
+      const board = new Board("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+      const legal = board.legalMoves().map(moveToUci);
+      expect(legal).toContain(nnueResult?.result?.bestMove);
+
+      // Invalid positions return an error reply instead of throwing out of the worker.
+      onmessage({
+        data: {
+          id: 10,
+          type: "search",
+          fen: "not a fen",
+          options: { movetime: 100, depth: 1, multipv: 1 },
+        },
+      });
+      const error = posted.find((m) => m.id === 10 && m.type === "error");
+      expect(error?.message).toBeTruthy();
     } finally {
+      setNnueEnabled(false);
       delete (globalThis as Record<string, unknown>)["self"];
     }
   });

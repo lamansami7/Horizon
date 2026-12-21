@@ -6,6 +6,28 @@ It has its own bitboard board, move rules, position scoring, neural evaluation a
 
 This repo is for maximum playing strength only. The engine must play like a chess engine, not like a person. Human-like play (move sampling, the Maia model, level windows and slips) belongs to the separate chess-bot app and must not be added here.
 
+## Play in the browser
+
+HORIZON has a browser chess interface in `index.html` + `src/ui/`. It runs the real HORIZON engine in a Web Worker; chess.js is used only for the board rules and SAN notation, never for choosing moves.
+
+```sh
+bun install
+bun run dev       # local dev server (Vite, port 5173)
+bun run build     # production build in dist/
+bun run preview   # serve the production build
+bun run test      # 76 tests: 52 engine + 24 interface
+```
+
+The interface has click-to-move with legal-move hints, last-move and check highlights, promotion picker, castling, en passant, check/checkmate/stalemate/draw detection, choice of White or Black, thinking time (0.5-5 s), New Game / Undo / Restart, board flip, algebraic move list, live search information (depth, score, nodes, NPS, PV, thinking time), engine errors with a Retry move button, dark/light theme, and a responsive layout for desktop, Chromebook and mobile. New Game, Restart and Undo stop the running search, and stale worker replies are ignored.
+
+Evaluation defaults to the engine default (classical HCE). The Evaluation selector can switch to the bundled NNUE model `hs-nnue-v4-static-b6-h32` with its metadata default blend 0.5; if the model is not available the option is disabled and explained instead of silently falling back. The full NNUE code and model files are unchanged.
+
+Production build size: about 171 KB compressed (main JS 19 KB, CSS 4 KB, Web Worker 148 KB including the quantized NNUE model; 240 KB raw worker). Tested in Chromium at 1366x768 and 390x844; with 4x CPU slowdown as a low-power Chromebook proxy, engine ready took 0.77 s, a 1-second move search replied in about 1.2 s (depth 14), and Flip board responded in 39 ms. This is a proxy, not a physical Chromebook test.
+
+| Desktop dark | Desktop light | Mobile dark |
+| --- | --- | --- |
+| ![Desktop dark theme](screenshots/desktop-dark.png) | ![Desktop light theme](screenshots/desktop-light.png) | ![Mobile dark theme](screenshots/mobile-dark.png) |
+
 ## Status
 
 Horizon does not beat full-strength Stockfish yet. Work is in progress.
@@ -152,6 +174,12 @@ Endgame knowledge is part of the classical evaluation: endgame piece-square tabl
 - `src/lib/hs/worker.ts` — browser Web Worker entry point.
 - `src/lib/hs/hs.test.ts` — engine tests (52, including the Web Worker message protocol, stale-accumulator refresh, rules edge cases, evaluation symmetry, Zobrist keys, eval cache, insufficient-material cache, NNUE/classical cache isolation, king-bucket accumulators, 16-bucket version 3, NNUE cache, residual models, metadata blend and time allocation).
 - `src/lib/engine.ts` — worker wrapper and result/option types.
+- `index.html`, `src/main.ts`, `src/style.css`, `vite.config.ts` — browser page, entry, styles and Vite build config.
+- `src/ui/app.ts` — interface controller: board events, controls, promotion and result overlays, status, move list, theme.
+- `src/ui/chess-game.ts` — chess.js rules and SAN wrapper; validates player moves and engine UCI moves.
+- `src/ui/engine-client.ts` — Web Worker search controller with cancellation and stale-result rejection.
+- `src/ui/chess-game.test.ts`, `src/ui/engine-client.test.ts` — interface tests (15 rules/undo/status, 9 worker/request handling).
+- `public/favicon.svg`, `screenshots/` — page icon and interface screenshots.
 - `scripts/benchmark-engine.mjs` — quick tactical suite (mates, promotion, hanging piece, opening search) and speed check.
 - `scripts/verify.mjs` — random playouts vs chess.js (legal moves, hash, eval symmetry, make/unmake) and NNUE accumulator check.
 - `scripts/perft.mjs` — deep perft on standard positions with make/unmake restore checks.
@@ -170,8 +198,11 @@ Needs [Bun](https://bun.sh) for the scripts.
 
 ```sh
 bun install
-bun run test          # engine tests (52)
+bun run test          # all tests (76: 52 engine + 15 game rules + 9 engine client)
 bun run typecheck     # TypeScript check
+bun run dev           # browser interface at http://localhost:5173
+bun run build         # production build for the browser interface (dist/)
+bun run preview       # serve the production build
 bun run benchmark     # tactic and speed check
 bun run verify        # random-play verification vs chess.js + NNUE accumulators
 bun run perft         # deep perft (PERFT_DEEP=1 for depth 5 on startpos and position 3)
@@ -190,7 +221,7 @@ searchPosition(fen, { wtime: 60000, btime: 60000, winc: 100, binc: 100, depth: 6
 
 ## Testing and benchmark methodology
 
-- Unit tests (`src/lib/hs/hs.test.ts`) are small, deterministic checks for rules, evaluation terms, search tactics, NNUE state and the worker protocol.
+- Unit tests (`src/lib/hs/hs.test.ts`) are small, deterministic checks for rules, evaluation terms, search tactics, NNUE state and the worker protocol. Interface tests (`src/ui/*.test.ts`) cover legal/illegal moves, both colours, castling, en passant, promotion, checkmate, stalemate, draws, undo, worker options, cancellation and stale replies. The browser interface was also checked in Chromium (dev and production build) with real HORIZON moves, promotion, castling, checkmate/stalemate overlays, Undo/Restart during thinking, light/dark themes and mobile sizing.
 - Perft (`scripts/perft.mjs`): the engine's legal move generator is checked against the standard reference counts: start position, Kiwipete, position 3 (ep/pins), position 4 and its mirror (promotions/castling), position 5, and position 6, up to depth 4, and depth 5 on the start position and position 3 (`PERFT_DEEP=1`). `makeMove`/`unmakeMove` is checked for exact state restore at every leaf (6,723 checks, 0 errors).
 - Independent move-generation check (`scripts/verify.mjs`): 300 random games against chess.js (20,772 positions) compare the full legal move lists, the incremental hash against a full recompute and a fresh `Board(fen)`, mirror symmetry of the classical evaluation, and make/unmake state restore. A second pass with NNUE enabled plays 80 random games (4,738 positions) and checks the accumulators against a full refresh and a fresh board.
 - Benchmark: a fixed-depth search (node count and best move) or a fixed-time search (depth and nodes per second), plus a fixed tactical suite: mate in one, hanging queen, back-rank mate, Scholar's mate, queen mate on f7, promote to win, win the hanging rook. Because this VM is shared and noisy, speed comparisons use paired interleaved runs that alternate which build goes first, and exact changes must keep the best moves, scores and PVs identical. Warm repeated-position benchmarks overstate the evaluation-cache gain for real games; cold single-search benchmarks and match node counts give the in-game rate.
@@ -258,6 +289,7 @@ Use `--buckets 1`, `6`, `16` or `64` (model versions 1, 2 and 3). `scripts/nnue-
 - NNUE is optional and off by default. The bundled model (`hs-nnue-v4-static-b6-h32`, default blend 0.5 with classical) beats the old bundled NNUE (71.9% at 100 ms) and wins at equal depth against classical (57.3%), but at 100 ms it loses to classical (42.7%) because it is slower (about 0.54x NPS for the blend). Pure NNUE plays worse than the blend.
 - The transposition table does not store the halfmove clock (standard approximation), and the fifty-move rule is treated as a draw at halfmove 100 except when the last move is checkmate.
 - The deadline check runs every 512 nodes, so a search can overshoot its deadline by a very small amount. The engine still returns its last completed legal move.
+- The browser interface was checked in headless Chromium, not on a physical Chromebook or in Safari/Firefox. The engine runs in one Web Worker (one search thread); browser search depth is lower than native Bun runs because of JavaScript worker overhead.
 - The classical cache (3 MiB) and NNUE cache (3 MiB) are static module memory, allocated even when only one evaluation is used.
 
 ## Name and identifiers

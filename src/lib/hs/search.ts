@@ -40,7 +40,7 @@ import {
   type HistorySeed,
 } from "./board";
 import { evaluate as evaluate } from "./eval";
-import { nnueActive, setNnueEnabled } from "./nnue";
+import { nnueActive, setNnueBlend, setNnueEnabled } from "./nnue";
 import { allocateMoveTime } from "./time";
 
 const INF = 32000;
@@ -64,6 +64,8 @@ export type HsAnalyzeOptions = {
   fresh?: boolean;
   /** Enable neural evaluation for this and later searches (classical stays the default). */
   nnue?: boolean;
+  /** NNUE weight in (0, 1] when nnue is enabled (1 = pure NNUE; model default otherwise). */
+  nnueBlend?: number;
 };
 
 export type SearchInfo = (result: EngineResult) => void;
@@ -1059,6 +1061,7 @@ export function searchPosition(
   onInfo?: SearchInfo,
 ): EngineResult {
   if (options.nnue !== undefined) setNnueEnabled(options.nnue);
+  if (options.nnueBlend !== undefined) setNnueBlend(options.nnueBlend);
   const search = new HsSearch(fen, options.position);
   return search.analyze(options, onInfo);
 }

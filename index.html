@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0f172a" />
+    <meta
+      name="description"
+      content="Play chess against HORIZON, an independent chess engine that runs fully in your browser."
+    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>HORIZON Chess</title>
+    <script>
+      (function () {
+        try {
+          var stored = localStorage.getItem("horizon-theme");
+          var theme =
+            stored === "light" || stored === "dark"
+              ? stored
+              : window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
+                ? "light"
+                : "dark";
+          document.documentElement.dataset.theme = theme;
+        } catch (e) {
+          document.documentElement.dataset.theme = "dark";
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">♞</span>
+          <div class="brand-text">
+            <h1>HORIZON</h1>
+            <p>Play chess against the Horizon engine</p>
+          </div>
+        </div>
+        <div class="top-actions">
+          <span id="engine-badge" class="badge badge-loading" role="status">Loading engine…</span>
+          <button id="theme-toggle" class="btn ghost theme-toggle" type="button" aria-label="Switch theme">
+            ☀ Light
+          </button>
+        </div>
+      </header>
+
+      <main class="layout">
+        <section class="board-area" aria-label="Chess board area">
+          <div id="top-player" class="player-strip"></div>
+          <div class="board-frame">
+            <div id="board" class="board" role="group" aria-label="Chess board"></div>
+
+            <div id="promotion" class="overlay" hidden>
+              <div class="overlay-card" role="dialog" aria-modal="true" aria-labelledby="promotion-title">
+                <h2 id="promotion-title">Promote pawn</h2>
+                <p>Choose a piece for your pawn.</p>
+                <div id="promotion-options" class="promotion-options"></div>
+                <button id="promotion-cancel" class="btn ghost" type="button">Cancel</button>
+              </div>
+            </div>
+
+            <div id="result-overlay" class="overlay" hidden>
+              <div class="overlay-card" role="alertdialog" aria-modal="false" aria-labelledby="result-title">
+                <h2 id="result-title">Checkmate</h2>
+                <p id="result-detail"></p>
+                <button id="result-new-game" class="btn primary" type="button">New Game</button>
+              </div>
+            </div>
+          </div>
+          <div id="bottom-player" class="player-strip"></div>
+
+          <div class="board-tools">
+            <button id="flip-btn" class="btn ghost" type="button" title="Flip the board">
+              ⇅ Flip board
+            </button>
+            <span id="turn-indicator" class="turn-indicator" aria-live="polite">White to move</span>
+          </div>
+        </section>
+
+        <aside class="panel" aria-label="Game controls and information">
+          <section class="card status-card">
+            <div class="status-head">
+              <span id="game-status" class="status-pill" aria-live="polite">Loading…</span>
+              <span id="thinking-indicator" class="thinking-indicator" hidden></span>
+            </div>
+            <div class="engine-box">
+              <div class="engine-box-head">
+                <span class="engine-label">Horizon search</span>
+                <button id="retry-btn" class="btn tiny" type="button" hidden>Retry move</button>
+              </div>
+              <div id="search-info" class="search-info">Waiting for Horizon…</div>
+              <div id="pv-line" class="pv-line"></div>
+            </div>
+            <div id="notice" class="notice" role="status" aria-live="polite"></div>
+            <div class="actions">
+              <button id="new-game-btn" class="btn primary" type="button">New Game</button>
+              <button id="undo-btn" class="btn" type="button">Undo</button>
+              <button id="restart-btn" class="btn" type="button" title="Restart with the current game settings">
+                Restart
+              </button>
+            </div>
+          </section>
+
+          <section class="card setup-card">
+            <h2>Game setup</h2>
+            <div class="field">
+              <span class="field-label">Play as</span>
+              <div class="segmented" role="group" aria-label="Play as">
+                <button id="color-white" class="segment active" type="button" aria-pressed="true">
+                  <span class="side-dot white" aria-hidden="true"></span> White
+                </button>
+                <button id="color-black" class="segment" type="button" aria-pressed="false">
+                  <span class="side-dot black" aria-hidden="true"></span> Black
+                </button>
+              </div>
+            </div>
+            <label class="field" for="time-select">
+              <span class="field-label">Thinking time</span>
+              <select id="time-select" class="select">
+                <option value="500">0.5 seconds</option>
+                <option value="1000" selected>1 second</option>
+                <option value="2000">2 seconds</option>
+                <option value="3000">3 seconds</option>
+                <option value="5000">5 seconds</option>
+              </select>
+            </label>
+            <label class="field" for="eval-select">
+              <span class="field-label">Evaluation</span>
+              <select id="eval-select" class="select">
+                <option value="classical" selected>Classical HCE (engine default)</option>
+                <option value="nnue">NNUE + classical (blend 0.5)</option>
+              </select>
+            </label>
+            <p id="eval-note" class="hint"></p>
+            <p class="hint">Setup changes apply on New Game.</p>
+          </section>
+
+          <section class="card moves-card">
+            <div class="card-head">
+              <h2>Moves</h2>
+              <span id="move-count" class="move-count">0 moves</span>
+            </div>
+            <div id="move-list" class="move-list" aria-live="polite" aria-label="Move list in algebraic notation"></div>
+          </section>
+        </aside>
+      </main>
+
+      <footer class="footer">
+        HORIZON runs entirely in your browser in a Web Worker. No network, no external engine.
+      </footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

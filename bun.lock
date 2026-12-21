@@ -4,10 +4,13 @@
   "workspaces": {
     "": {
       "name": "horizon",
+      "dependencies": {
+        "chess.js": "^1.4.0",
+      },
       "devDependencies": {
         "@types/node": "^22.16.5",
-        "chess.js": "^1.4.0",
         "typescript": "^5.8.3",
+        "vite": "^8.4.4",
         "vitest": "^4.1.10",
       },
     },

@@ -36,6 +36,26 @@ export type EngineResult = {
   elapsedMs: number;
 };
 
+export type NnueInfo = {
+  enabled: boolean;
+  active: boolean;
+  available: boolean;
+  reason: string;
+  hidden: number;
+  version: number;
+  buckets: number;
+  inputs: number;
+  weights: number;
+  blend: number;
+  residual: number;
+  name: string;
+};
+
+export type EngineStatus = {
+  name: string;
+  nnue: NnueInfo;
+};
+
 export type AnalyzeOptions = {
   /** Hard time budget in ms. Takes priority over the clock fields. */
   movetime?: number;
@@ -56,6 +76,10 @@ export type AnalyzeOptions = {
    * Kept for callers that request a clean decisive search.
    */
   fresh?: boolean;
+  /** Enable neural evaluation for this search (classical remains the default). */
+  nnue?: boolean;
+  /** NNUE weight in (0, 1] when nnue is enabled (1 = pure NNUE). */
+  nnueBlend?: number;
 };
 
 function fenWhiteToMove(fen: string): boolean {
@@ -67,7 +91,7 @@ type WorkerRequest =
   | { id: number; type: "search"; fen: string; options: AnalyzeOptions };
 
 type WorkerReply =
-  | { id: number; type: "ready" }
+  | { id: number; type: "ready"; status: EngineStatus }
   | { id: number; type: "info"; result: EngineResult }
   | { id: number; type: "result"; result: EngineResult }
   | { id: number; type: "error"; message: string };
@@ -96,8 +120,24 @@ type PendingSearch = {
 
 export class Engine {
   private worker: Worker | null = null;
-  private readyPromise: Promise<void> = Promise.resolve();
-  private resolveReady: (() => void) | null = null;
+  private readyPromise: Promise<EngineStatus> = Promise.resolve({
+    name: "Horizon",
+    nnue: {
+      enabled: false,
+      active: false,
+      available: false,
+      reason: "not started",
+      hidden: 0,
+      version: 0,
+      buckets: 0,
+      inputs: 0,
+      weights: 0,
+      blend: 1,
+      residual: 0,
+      name: "",
+    },
+  });
+  private resolveReady: ((status: EngineStatus) => void) | null = null;
   private rejectReady: ((error: Error) => void) | null = null;
   private nextId = 1;
   private pending: PendingSearch | null = null;
@@ -114,7 +154,7 @@ export class Engine {
     this.lastError = "";
     const worker = new Worker(new URL("./hs/worker.ts", import.meta.url), { type: "module" });
     this.worker = worker;
-    this.readyPromise = new Promise<void>((resolve, reject) => {
+    this.readyPromise = new Promise<EngineStatus>((resolve, reject) => {
       this.resolveReady = resolve;
       this.rejectReady = reject;
     });
@@ -150,7 +190,7 @@ export class Engine {
   private handleMessage(message: WorkerReply): void {
     if (!message) return;
     if (message.type === "ready") {
-      this.resolveReady?.();
+      this.resolveReady?.(message.status);
       this.resolveReady = null;
       this.rejectReady = null;
       return;
@@ -170,7 +210,7 @@ export class Engine {
     pending.resolve(message.result);
   }
 
-  ready(): Promise<void> {
+  ready(): Promise<EngineStatus> {
     if (this.closed) return Promise.reject(new Error("Engine is closed."));
     if (!this.worker) {
       this.spawn();

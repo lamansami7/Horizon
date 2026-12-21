@@ -11,12 +11,18 @@
     "match": "bun scripts/sf-arena.mjs",
     "ab": "bun scripts/ab-arena.mjs",
     "verify": "bun scripts/verify.mjs",
-    "perft": "bun scripts/perft.mjs"
+    "perft": "bun scripts/perft.mjs",
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
   },
   "devDependencies": {
     "@types/node": "^22.16.5",
-    "chess.js": "^1.4.0",
     "typescript": "^5.8.3",
+    "vite": "^8.4.4",
     "vitest": "^4.1.10"
+  },
+  "dependencies": {
+    "chess.js": "^1.4.0"
   }
 }
