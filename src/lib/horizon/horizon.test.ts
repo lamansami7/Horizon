@@ -1,14 +1,23 @@
 import { describe, expect, it } from "vitest";
 import { Board, START_FEN, moveToUci } from "./board";
-import { evaluate, evaluateClassical, KING_ZONE_HI, KING_ZONE_LO, pawnAttackBits } from "./eval";
+import {
+  evaluate,
+  evaluateClassical,
+  evaluateClassicalFresh,
+  evalCacheHas,
+  KING_ZONE_HI,
+  KING_ZONE_LO,
+  pawnAttackBits,
+} from "./eval";
 import {
   decodeNnueModel,
   getNnueModel,
   installNnueModel,
-  kingBucket,
   nnueActive,
+  nnueCacheHas,
   nnueChecksum,
-  nnueFeature,
+  nnueEvaluate,
+  nnueKingBucket,
   nnueStatus,
   setNnueBlend,
   setNnueEnabled,
@@ -262,60 +271,29 @@ describe("Horizon NNUE subsystem", () => {
     expect(model).not.toBeNull();
     expect(model!.version).toBe(NNUE_MODEL_META.version);
     expect(model!.hidden).toBe(NNUE_MODEL_META.hidden);
+    expect(model!.buckets).toBe((NNUE_MODEL_META as { buckets?: number }).buckets ?? 1);
     expect(model!.w1.length).toBe(768 * model!.buckets * model!.hidden);
     expect(model!.w2.length).toBe(model!.hidden);
-    if (model!.version === 2) expect(model!.bias).not.toBeNull();
-    expect(model!.name).toBe(NNUE_MODEL_META.name);
+    // Bundled NNUE 2.0 model uses the HORIZON model prefix.
+    expect(NNUE_MODEL_META.name).toBe("horizon-nnue-v4-static-b6-h32");
+    expect(model!.name).toBe("horizon-nnue-v4-static-b6-h32");
     expect(decodeNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 }).model).not.toBeNull();
     // A pre-rename legacy model name still decodes and is reported under the canonical prefix.
     const legacy = decodeNnueModel({
-      meta: { ...NNUE_MODEL_META, name: NNUE_MODEL_META.name.replace("horizon-nnue", "hs-nnue") },
+      meta: { ...NNUE_MODEL_META, name: "hs-nnue-v2-distill-h128" },
       b64: NNUE_MODEL_B64,
     });
     expect(legacy.model).not.toBeNull();
-    expect(legacy.model!.name).toBe(NNUE_MODEL_META.name);
+    expect(legacy.model!.name).toBe("horizon-nnue-v2-distill-h128");
     expect(legacy.model!.checksum).toBe(model!.checksum);
     const flipped = (NNUE_MODEL_B64[4] === "A" ? "B" : "A") + NNUE_MODEL_B64.slice(1);
     expect(decodeNnueModel({ meta: NNUE_MODEL_META, b64: flipped }).model).toBeNull();
-    expect(decodeNnueModel({ meta: { ...NNUE_MODEL_META, version: 99 }, b64: NNUE_MODEL_B64 }).model).toBeNull();
-    // Legacy v1 layout (768 absolute features, no bias) still decodes.
-    const bytes = new Uint8Array(768 * 8 + 8);
-    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 37 + 11) & 0xff;
-    const v1 = decodeNnueModel({
-      meta: { version: 1, name: "horizon-nnue-v1-legacy-test", hidden: 8, checksum: nnueChecksum(bytes) },
-      b64: Buffer.from(bytes).toString("base64"),
-    });
-    expect(v1.model).not.toBeNull();
-    expect(v1.model!.buckets).toBe(1);
-    expect(v1.model!.bias).toBeNull();
-    // King-bucket indexing: mirrored king squares share a bucket; buckets stride by 768.
-    expect(kingBucket(4, 16)).toBe(kingBucket(3, 16)); // e1 and d1 mirror to the same zone
-    expect(kingBucket(0, 16)).toBe(kingBucket(7, 16)); // a1 and h1
-    expect(kingBucket(0, 16)).toBe(kingBucket(56, 16)); // a1 and a8 (rank mirrored)
-    expect(kingBucket(28, 1)).toBe(0);
-    expect(nnueFeature(0, 1, 0, 1)).toBe(768 + nnueFeature(0, 1, 0, 0));
-    // Perspective flip symmetry of feature indices (white pawn e2 vs black pawn e7).
-    expect(nnueFeature(0, 1, 12)).toBe(nnueFeature(1, 9, 52));
-    // Blend weight 1 is exactly the classical evaluation; 0 is pure NNUE. Reset afterwards.
-    const board = new Board("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1");
-    board.refreshAcc();
-    setNnueEnabled(true);
-    try {
-      const pure = evaluate(board);
-      setNnueBlend(1);
-      expect(evaluate(board)).toBe(evaluateClassical(board));
-      setNnueBlend(0.5);
-      expect(evaluate(board)).toBe(Math.round(0.5 * pure + 0.5 * evaluateClassical(board)));
-      setNnueBlend(0);
-      expect(evaluate(board)).toBe(pure);
-    } finally {
-      setNnueBlend(0);
-      setNnueEnabled(false);
-    }
+    expect(decodeNnueModel({ meta: { ...NNUE_MODEL_META, version: 9 }, b64: NNUE_MODEL_B64 }).model).toBeNull();
   });
 
   it("keeps incremental accumulators equal to a full refresh and is antisymmetric", () => {
     setNnueEnabled(true);
+    setNnueBlend(1);
     try {
       expect(nnueActive()).toBe(true);
       const fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1";
@@ -362,6 +340,136 @@ describe("Horizon NNUE subsystem", () => {
     } finally {
       setNnueEnabled(false);
     }
+  });
+
+  it("keeps king-bucket accumulators exact when a king crosses a bucket boundary", () => {
+    // Build a small synthetic version 2 model (6 king buckets, 8 hidden units)
+    // so this test exercises the bucket code paths even when the bundled model
+    // is a version 1 model.
+    const hidden = 8;
+    const buckets = 6;
+    const bytes = new Uint8Array(buckets * 768 * hidden + hidden);
+    for (let i = 0; i < bytes.length; i++) {
+      let x = Math.imul(i + 1, 2654435761) >>> 0;
+      x ^= x >>> 15;
+      bytes[i] = x & 0xff;
+    }
+    let raw = "";
+    for (let i = 0; i < bytes.length; i++) raw += String.fromCharCode(bytes[i]!);
+    const encoded = {
+      meta: { version: 2, name: "test-b6-h8", hidden, buckets, checksum: nnueChecksum(bytes) },
+      b64: btoa(raw),
+    };
+    expect(installNnueModel(encoded)).toBe(true);
+    expect(
+      decodeNnueModel({ meta: { ...encoded.meta, buckets: 1 }, b64: encoded.b64 }).model,
+    ).toBeNull();
+    setNnueEnabled(true);
+    try {
+      expect(getNnueModel()!.buckets).toBe(6);
+      const fen = "4k3/8/8/8/8/8/8/4K3 w - - 0 1";
+      const board = new Board(fen);
+      board.refreshAcc();
+      expect(board.checkAcc()).toBe(0);
+      // Kings walk across file and rank bucket boundaries (all moves legal).
+      const moves = [
+        "e1e2", "e8e7", "e2e3", "e7e6", "e3d4", "e6d6",
+        "d4c4", "d6c6", "c4b4", "c6b6", "b4a4", "b6a6",
+      ];
+      for (const uci of moves) {
+        const move = board.legalMoves().find((m) => moveToUci(m) === uci);
+        expect(move, uci).toBeDefined();
+        expect(board.makeMove(move!)).toBe(true);
+        expect(board.checkAcc()).toBe(0);
+        const fresh = new Board(board.fen());
+        fresh.refreshAcc();
+        expect(evaluate(board)).toBe(evaluate(fresh));
+      }
+      while (board.histPly > 0) {
+        board.unmakeMove();
+        expect(board.checkAcc()).toBe(0);
+      }
+      expect(board.fen()).toBe(fen);
+      // Castling moves the king from the centre to a castled bucket.
+      const castle = new Board("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1");
+      castle.refreshAcc();
+      const oo = castle.legalMoves().find((m) => moveToUci(m) === "e1g1");
+      expect(oo).toBeDefined();
+      expect(castle.makeMove(oo!)).toBe(true);
+      expect(castle.checkAcc()).toBe(0);
+      const freshCastle = new Board(castle.fen());
+      freshCastle.refreshAcc();
+      expect(evaluate(castle)).toBe(evaluate(freshCastle));
+      // Loading a new position into a reused board rebuilds bucket accumulators.
+      const reused = new Board(fen);
+      reused.makeMove(reused.legalMoves()[0]!);
+      reused.loadFen("r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1");
+      expect(reused.checkAcc()).toBe(0);
+      const freshLoaded = new Board(reused.fen());
+      freshLoaded.refreshAcc();
+      expect(evaluate(reused)).toBe(evaluate(freshLoaded));
+      // setPosition with a move-history seed also rebuilds the accumulators.
+      const movedFen = "r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4";
+      reused.setPosition(movedFen, {
+        initialFen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6"],
+      });
+      expect(reused.fen()).toBe(movedFen);
+      expect(reused.checkAcc()).toBe(0);
+      const freshMoved = new Board(movedFen);
+      freshMoved.refreshAcc();
+      expect(evaluate(reused)).toBe(evaluate(freshMoved));
+      // Random playouts under the bucket model keep both accumulators exact.
+      let walkState = 0x13579bdf;
+      const walkRng = () => {
+        walkState ^= walkState << 13;
+        walkState ^= walkState >>> 17;
+        walkState ^= walkState << 5;
+        return (walkState >>> 0) / 4294967296;
+      };
+      let played = 0;
+      for (const startFen of [fen, "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"]) {
+        const b = new Board(startFen);
+        b.refreshAcc();
+        for (let ply = 0; ply < 45; ply++) {
+          const legal = b.legalMoves();
+          if (!legal.length) break;
+          if (!b.makeMove(legal[Math.floor(walkRng() * legal.length)]!)) break;
+          played++;
+          expect(b.checkAcc()).toBe(0);
+        }
+        while (b.histPly > 0) {
+          b.unmakeMove();
+          expect(b.checkAcc()).toBe(0);
+        }
+        expect(b.fen()).toBe(startFen);
+      }
+      expect(played).toBeGreaterThan(30);
+    } finally {
+      setNnueEnabled(false);
+      expect(installNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 })).toBe(true);
+    }
+  });
+
+  it("does not read or write classical cache entries while NNUE is active", () => {
+    const fen = "r2q1rk1/pp1bbppp/2n1pn2/2pp4/3P1B2/2PBPN2/PP1N1PPP/R2Q1RK1 w - - 0 9";
+    const board = new Board(fen);
+    board.refreshAcc();
+    expect(evalCacheHas(board)).toBe(false);
+    setNnueEnabled(true);
+    setNnueBlend(1);
+    try {
+      const nnueScore = evaluate(board);
+      expect(evalCacheHas(board)).toBe(false);
+      expect(nnueScore).toBe(evaluate(new Board(fen)));
+    } finally {
+      setNnueEnabled(false);
+    }
+    // With NNUE off the same position uses the classical evaluator and cache.
+    const fresh = evaluateClassicalFresh(board);
+    expect(evaluate(board)).toBe(fresh);
+    expect(evalCacheHas(board)).toBe(true);
+    expect(evaluateClassical(board)).toBe(fresh);
   });
 
   it("falls back to classical evaluation when the model is invalid", () => {
@@ -434,6 +542,242 @@ describe("Horizon NNUE subsystem", () => {
       expect(res.candidates[0]?.mate).toBe(1);
     } finally {
       setNnueEnabled(false);
+    }
+  });
+
+  it("keeps version 3 king-bucket accumulators exact and clears the NNUE cache on model change", () => {
+    const hidden = 8;
+    const buckets = 16;
+    const bytes = new Uint8Array(buckets * 768 * hidden + hidden);
+    for (let i = 0; i < bytes.length; i++) {
+      let x = Math.imul(i + 1, 2246822519) >>> 0;
+      x ^= x >>> 13;
+      bytes[i] = x & 0xff;
+    }
+    let raw = "";
+    for (let i = 0; i < bytes.length; i++) raw += String.fromCharCode(bytes[i]!);
+    const encoded = {
+      meta: { version: 3, name: "test-b16-h8", hidden, buckets, checksum: nnueChecksum(bytes) },
+      b64: btoa(raw),
+    };
+    expect(installNnueModel(encoded)).toBe(true);
+    // Version 3 requires 16 or 64 buckets.
+    expect(decodeNnueModel({ meta: { ...encoded.meta, buckets: 6 }, b64: encoded.b64 }).model).toBeNull();
+    expect(decodeNnueModel({ meta: { ...encoded.meta, buckets: 32 }, b64: encoded.b64 }).model).toBeNull();
+    expect(decodeNnueModel({ meta: { ...encoded.meta, version: 2 }, b64: encoded.b64 }).model).toBeNull();
+    setNnueEnabled(true);
+    try {
+      expect(getNnueModel()!.version).toBe(3);
+      expect(getNnueModel()!.buckets).toBe(16);
+      // One-bucket models map every king square to bucket 0 on both perspectives.
+      expect(nnueKingBucket(0, 0, 1)).toBe(0);
+      expect(nnueKingBucket(63, 1, 1)).toBe(0);
+      expect(nnueKingBucket(60, 0, 64)).toBe(60);
+      const board = new Board("4k3/8/8/8/8/8/8/4K3 w - - 0 1");
+      board.refreshAcc();
+      expect(board.checkAcc()).toBe(0);
+      const walk = [
+        "e1e2", "e8e7", "e2e3", "e7e6", "e3d4", "e6d6",
+        "d4c4", "d6c6", "c4b4", "c6b6", "b4a4", "b6a6", "a4a3", "a6a7",
+      ];
+      for (const uci of walk) {
+        const mv = board.legalMoves().find((m) => moveToUci(m) === uci);
+        expect(mv, uci).toBeDefined();
+        expect(board.makeMove(mv!)).toBe(true);
+        expect(board.checkAcc()).toBe(0);
+        const fresh = new Board(board.fen());
+        fresh.refreshAcc();
+        expect(evaluate(board)).toBe(evaluate(fresh));
+      }
+      // The first evaluate() fills the NNUE cache; installing a model clears it.
+      expect(nnueCacheHas(board)).toBe(true);
+      const before = evaluate(board);
+      expect(installNnueModel(encoded)).toBe(true);
+      expect(nnueCacheHas(board)).toBe(false);
+      expect(evaluate(board)).toBe(before);
+      // Reusing a board with a v3 model: king crosses a bucket border and the
+      // perspective accumulator must be rebuilt (also covered by checkAcc).
+      const castle = new Board("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1");
+      castle.refreshAcc();
+      const oo = castle.legalMoves().find((m) => moveToUci(m) === "e1g1");
+      expect(oo).toBeDefined();
+      expect(castle.makeMove(oo!)).toBe(true);
+      expect(castle.checkAcc()).toBe(0);
+      const freshCastle = new Board(castle.fen());
+      freshCastle.refreshAcc();
+      expect(evaluate(castle)).toBe(evaluate(freshCastle));
+      // Random playout keeps both accumulators exact, including unmake.
+      let state = 0x2468ace1;
+      const rnd = () => {
+        state ^= state << 13;
+        state ^= state >>> 17;
+        state ^= state << 5;
+        return (state >>> 0) / 4294967296;
+      };
+      const play = new Board("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1");
+      play.refreshAcc();
+      const seen: string[] = [play.fen()];
+      for (let ply = 0; ply < 50; ply++) {
+        const legal = play.legalMoves();
+        if (!legal.length) break;
+        if (!play.makeMove(legal[Math.floor(rnd() * legal.length)]!)) break;
+        seen.push(play.fen());
+        expect(play.checkAcc()).toBe(0);
+      }
+      while (play.histPly > 0) {
+        play.unmakeMove();
+        expect(play.checkAcc()).toBe(0);
+      }
+      expect(play.fen()).toBe(seen[0]);
+    } finally {
+      setNnueEnabled(false);
+      expect(installNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 })).toBe(true);
+    }
+  });
+
+  it("adds a residual model on top of the classical evaluation", () => {
+    const hidden = 8;
+    const buckets = 16;
+    const bytes = new Uint8Array(buckets * 768 * hidden + hidden);
+    for (let i = 0; i < bytes.length; i++) {
+      let x = Math.imul(i + 7, 2654435761) >>> 0;
+      x ^= x >>> 15;
+      bytes[i] = x & 0xff;
+    }
+    let raw = "";
+    for (let i = 0; i < bytes.length; i++) raw += String.fromCharCode(bytes[i]!);
+    const meta = { version: 3, name: "test-residual", hidden, buckets, checksum: nnueChecksum(bytes) };
+    const encoded = { meta: { ...meta, residual: 0.75 }, b64: btoa(raw) };
+    expect(installNnueModel(encoded)).toBe(true);
+    expect(decodeNnueModel({ meta: { ...meta, residual: -1 }, b64: encoded.b64 }).model).toBeNull();
+    expect(decodeNnueModel({ meta: { ...meta, residual: "x" }, b64: encoded.b64 }).model).toBeNull();
+    expect(getNnueModel()!.residual).toBe(0.75);
+    setNnueEnabled(true);
+    try {
+      const board = new Board("r2q1rk1/pp1bbppp/2n1pn2/2pp4/3P1B2/2PBPN2/PP1N1PPP/R2Q1RK1 w - - 0 9");
+      board.refreshAcc();
+      const rawScore = nnueEvaluate(board)!;
+      const classical = evaluateClassical(board);
+      expect(nnueStatus().residual).toBe(0.75);
+      expect(evaluate(board)).toBe(Math.round(classical + 0.75 * rawScore));
+      setNnueBlend(0.5);
+      expect(evaluate(board)).toBe(Math.round(classical + 0.375 * rawScore));
+      setNnueBlend(0);
+      expect(evaluate(board)).toBe(classical);
+      setNnueBlend(1);
+      // The residual part is antisymmetric; the classical part keeps its tempo term.
+      const black = new Board(board.fen().replace(" w ", " b "));
+      expect(nnueEvaluate(black)).toBe(-rawScore);
+      const symRound = (x: number) => (x >= 0 ? Math.round(x) : -Math.round(-x));
+      expect(evaluate(black)).toBe(symRound(evaluateClassical(black) + 0.75 * -rawScore));
+    } finally {
+      setNnueBlend(1);
+      setNnueEnabled(false);
+      expect(installNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 })).toBe(true);
+    }
+  });
+
+  it("applies and validates the default blend stored in model metadata", () => {
+    const hidden = 8;
+    const buckets = 16;
+    const bytes = new Uint8Array(buckets * 768 * hidden + hidden);
+    for (let i = 0; i < bytes.length; i++) {
+      let x = Math.imul(i + 13, 3266489917) >>> 0;
+      x ^= x >>> 14;
+      bytes[i] = x & 0xff;
+    }
+    let raw = "";
+    for (let i = 0; i < bytes.length; i++) raw += String.fromCharCode(bytes[i]!);
+    const meta = { version: 3, name: "test-blend", hidden, buckets, checksum: nnueChecksum(bytes) };
+    expect(installNnueModel({ meta: { ...meta, blend: 0.5 }, b64: btoa(raw) })).toBe(true);
+    expect(decodeNnueModel({ meta: { ...meta, blend: 0 }, b64: btoa(raw) }).model).toBeNull();
+    expect(decodeNnueModel({ meta: { ...meta, blend: 1.5 }, b64: btoa(raw) }).model).toBeNull();
+    expect(decodeNnueModel({ meta: { ...meta, blend: "x" }, b64: btoa(raw) }).model).toBeNull();
+    setNnueEnabled(true);
+    try {
+      expect(getNnueModel()!.blend).toBe(0.5);
+      expect(nnueStatus().blend).toBe(0.5);
+      const board = new Board("r2q1rk1/pp1bbppp/2n1pn2/2pp4/3P1B2/2PBPN2/PP1N1PPP/R2Q1RK1 w - - 0 9");
+      board.refreshAcc();
+      const rawScore = nnueEvaluate(board)!;
+      const classical = evaluateClassicalFresh(board);
+      const symRound = (x: number) => (x >= 0 ? Math.round(x) : -Math.round(-x));
+      expect(evaluate(board)).toBe(symRound(classical + 0.5 * (rawScore - classical)));
+      setNnueBlend(0.25);
+      expect(evaluate(board)).toBe(symRound(classical + 0.25 * (rawScore - classical)));
+      // Re-installing the model restores its metadata blend.
+      expect(installNnueModel({ meta: { ...meta, blend: 0.5 }, b64: btoa(raw) })).toBe(true);
+      expect(nnueStatus().blend).toBe(0.5);
+    } finally {
+      setNnueBlend(1);
+      setNnueEnabled(false);
+      expect(installNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 })).toBe(true);
+    }
+  });
+
+  it("caches exact NNUE scores, isolates them from classical scores, and is colour-symmetric", () => {
+    const fen = "r2q1rk1/pp1bbppp/2n1pn2/2pp4/3P1B2/2PBPN2/PP1N1PPP/R2Q1RK1 w - - 0 9";
+    setNnueEnabled(true);
+    setNnueBlend(1);
+    try {
+      const board = new Board(fen);
+      const hadClassical = evalCacheHas(board);
+      const score = evaluate(board);
+      expect(nnueCacheHas(board)).toBe(true);
+      expect(evalCacheHas(board)).toBe(hadClassical);
+      // A cached value equals the value on a fresh board.
+      const fresh = new Board(fen);
+      fresh.refreshAcc();
+      expect(evaluate(fresh)).toBe(score);
+      // Changing the side to move negates the score and uses its own key.
+      const blackFen = fen.replace(" w ", " b ");
+      const black = new Board(blackFen);
+      expect(evaluate(black)).toBe(-score);
+      // Colour reversal: swap colours, flip ranks and swap the side to move.
+      const parts = fen.split(/\s+/);
+      const rows = parts[0]!
+        .split("/")
+        .reverse()
+        .map((row) =>
+          [...row].map((ch) => (ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase())).join(""),
+        );
+      const rights = parts[2] === "-" ? "-" : [...parts[2]!].map((ch) => (ch === ch.toUpperCase() ? ch.toLowerCase() : ch.toUpperCase())).join("");
+      const rev = new Board(`${rows.join("/")} ${parts[1] === "w" ? "b" : "w"} ${rights} - 0 9`);
+      rev.refreshAcc();
+      expect(evaluate(rev)).toBe(score);
+    } finally {
+      setNnueEnabled(false);
+    }
+  });
+
+  it("keeps NNUE scores bounded even with saturated accumulators", () => {
+    // All feature weights and output weights at the int8 limits.
+    const hidden = 8;
+    const bytes = new Uint8Array(768 * hidden + hidden);
+    bytes.fill(127, 0, 768 * hidden + hidden);
+    let raw = "";
+    for (let i = 0; i < bytes.length; i++) raw += String.fromCharCode(bytes[i]!);
+    const model = {
+      meta: { version: 1, name: "saturated", hidden, checksum: nnueChecksum(bytes), teacher: "synthetic" },
+      b64: btoa(raw),
+    };
+    expect(installNnueModel(model)).toBe(true);
+    setNnueEnabled(true);
+    try {
+      expect(getNnueModel()!.version).toBe(1);
+      expect(getNnueModel()!.hidden).toBe(hidden);
+      const board = new Board("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+      board.refreshAcc();
+      expect(board.checkAcc()).toBe(0);
+      const score = evaluate(board);
+      expect(Number.isFinite(score)).toBe(true);
+      expect(Math.abs(score)).toBeLessThanOrEqual(32000);
+      const fresh = new Board(board.fen());
+      fresh.refreshAcc();
+      expect(evaluate(fresh)).toBe(score);
+    } finally {
+      setNnueEnabled(false);
+      expect(installNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 })).toBe(true);
     }
   });
 });
@@ -793,5 +1137,86 @@ describe("Horizon time management", () => {
     const res = searchPosition(START_FEN, { wtime: 2000, winc: 0, depth: 64, multipv: 1 });
     expect(res.elapsedMs).toBeLessThan(1500);
     expect(legal.has(res.bestMove)).toBe(true);
+  });
+});
+
+describe("Horizon Zobrist hash and exact caches", () => {
+  it("uses independent 64-bit Zobrist keys", () => {
+    // These two positions had the same 64-bit key with the old linear xorshift
+    // generators: both key halves were correlated, so the effective key had
+    // only 32 bits of entropy.
+    const a = new Board("r3k2r/p1ppqpb1/bn2p1p1/3PN3/1p2P1n1/2N4p/PPPBBPPP/R4K1R b kq - 1 2");
+    const b = new Board("r1bq1rk1/pp2bppp/2n1pn2/3p4/3P4/1P1BPN2/P2NQPPP/R1B2RK1 b - - 0 9");
+    expect(a.hashLo === b.hashLo && a.hashHi === b.hashHi).toBe(false);
+    // No false collisions over deterministic random playouts. The hash covers
+    // pieces, side to move and castling rights, plus an ep square only when a
+    // capture is possible, so compare those fields.
+    const seen = new Map<string, string>();
+    for (let g = 0; g < 8; g++) {
+      const board = new Board(START_FEN);
+      let s = 0x1234567 + g * 7919;
+      const next = () => {
+        s = (Math.imul(s, 1103515245) + 12345) & 0x7fffffff;
+        return s / 0x80000000;
+      };
+      for (let ply = 0; ply < 60; ply++) {
+        const legal = board.legalMoves();
+        if (!legal.length) break;
+        expect(board.makeMove(legal[Math.floor(next() * legal.length)]!)).toBe(true);
+        const key = `${board.hashLo}:${board.hashHi}`;
+        const state = board.fen().split(" ").slice(0, 3).join(" ");
+        const prev = seen.get(key);
+        if (prev !== undefined) expect(prev).toBe(state);
+        seen.set(key, state);
+      }
+    }
+    expect(seen.size).toBeGreaterThan(250);
+  });
+
+  it("returns exact classical scores from the evaluation cache", () => {
+    const fen = "r1bq1rk1/pp2bppp/2n1pn2/2pp4/3P4/2PBPN2/PP1N1PPP/R1BQ1RK1 w - - 0 8";
+    const board = new Board(fen);
+    const fresh = evaluateClassicalFresh(board);
+    expect(evaluateClassical(board)).toBe(fresh);
+    expect(evalCacheHas(board)).toBe(true);
+    expect(evaluateClassical(board)).toBe(fresh);
+    // A child and its parent both get exact scores; unmake restores the parent.
+    const move = board.legalMoves()[0]!;
+    expect(board.makeMove(move)).toBe(true);
+    const childFresh = evaluateClassicalFresh(board);
+    expect(evaluateClassical(board)).toBe(childFresh);
+    board.unmakeMove();
+    expect(evaluateClassicalFresh(board)).toBe(fresh);
+    expect(evaluateClassical(board)).toBe(fresh);
+    // Random positions: cached scores equal fresh scores.
+    for (let i = 0; i < 40; i++) {
+      const b = new Board();
+      b.setPosition(fen, undefined);
+      const legal = b.legalMoves();
+      if (!legal.length) break;
+      expect(b.makeMove(legal[(i * 7) % legal.length]!)).toBe(true);
+      expect(evaluateClassical(b)).toBe(evaluateClassicalFresh(b));
+    }
+  });
+
+  it("keeps the cached insufficient-material result correct through captures and unmake", () => {
+    const fen = "4k3/8/8/8/8/8/4r3/3KR3 b - - 0 1";
+    const board = new Board(fen);
+    expect(board.isDrawByRule()).toBe(false);
+    // Black Rxe1+; White Kxe1 leaves only the two kings.
+    const rxe1 = board.legalMoves().find((m) => moveToUci(m) === "e2e1");
+    expect(rxe1).toBeDefined();
+    expect(board.makeMove(rxe1!)).toBe(true);
+    expect(board.isDrawByRule()).toBe(false);
+    const kxe1 = board.legalMoves().find((m) => moveToUci(m) === "d1e1");
+    expect(kxe1).toBeDefined();
+    expect(board.makeMove(kxe1!)).toBe(true);
+    expect(board.isInsufficientMaterial()).toBe(true);
+    expect(board.isDrawByRule()).toBe(true);
+    board.unmakeMove();
+    expect(board.isDrawByRule()).toBe(false);
+    board.unmakeMove();
+    expect(board.isDrawByRule()).toBe(false);
+    expect(board.fen()).toBe(fen);
   });
 });

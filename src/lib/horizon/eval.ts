@@ -9,7 +9,7 @@
 // Scores are centipawns. Internally `mg` and `eg` are white minus black; the
 // result is returned from the side-to-move perspective.
 
-import { nnueActive, nnueBlend, nnueEvaluate } from "./nnue";
+import { getNnueBlend, getNnueModel, nnueActive, nnueEvaluate } from "./nnue";
 import {
   BISHOP,
   BLACK,
@@ -181,24 +181,68 @@ function kingDanger(units: number): number {
   return d;
 }
 
-/**
- * Evaluation used by search: NNUE when enabled with a valid model, classical
- * otherwise. With a blend weight w = nnueBlend() in (0, 1) the result is
- * (1 - w) * NNUE + w * classical (rounded); the default w = 0 is pure NNUE.
- */
+/** Evaluation used by search: NNUE when enabled with a valid model, classical otherwise. */
 export function evaluate(board: Board): number {
   if (nnueActive()) {
     const score = nnueEvaluate(board);
     if (score !== null) {
-      const w = nnueBlend();
-      if (w > 0) return Math.round((1 - w) * score + w * evaluateClassical(board));
-      return score;
+      const w = getNnueBlend();
+      const residual = getNnueModel()?.residual ?? 0;
+      if (residual > 0) {
+        // Residual models predict a correction on top of classical evaluation.
+        if (w === 0) return evaluateClassical(board);
+        const classical = evaluateClassical(board);
+        const mixed = classical + residual * w * score;
+        return mixed >= 0 ? Math.round(mixed) : -Math.round(-mixed);
+      }
+      if (w === 1) return score;
+      const classical = evaluateClassical(board);
+      if (w === 0) return classical;
+      // Symmetric rounding keeps the blended score antisymmetric.
+      const mixed = classical + w * (score - classical);
+      return mixed >= 0 ? Math.round(mixed) : -Math.round(-mixed);
     }
   }
   return evaluateClassical(board);
 }
 
+// Direct-mapped cache for the classical evaluation. The score depends only on
+// the position (the same information that is in the Zobrist key), so a cached
+// value is exact: there is no depth or ply term. The cache holds only classical
+// scores; when NNUE is active `evaluate` returns before this function is used.
+// 2^18 entries use 3 MiB (two 32-bit keys and one 32-bit score per entry).
+const EVAL_CACHE_BITS = 18;
+const EVAL_CACHE_MASK = (1 << EVAL_CACHE_BITS) - 1;
+const EVAL_CACHE_EMPTY = 0x7fffffff;
+const evalKeysLo = new Int32Array(1 << EVAL_CACHE_BITS);
+const evalKeysHi = new Int32Array(1 << EVAL_CACHE_BITS);
+const evalScores = new Int32Array(1 << EVAL_CACHE_BITS).fill(EVAL_CACHE_EMPTY);
+
+/** True when a classical score for this position is in the evaluation cache (for tests). */
+export function evalCacheHas(board: Board): boolean {
+  const idx = board.hashLo & EVAL_CACHE_MASK;
+  return (
+    evalScores[idx] !== EVAL_CACHE_EMPTY &&
+    evalKeysLo[idx] === board.hashLo &&
+    evalKeysHi[idx] === board.hashHi
+  );
+}
+
 export function evaluateClassical(board: Board): number {
+  const lo = board.hashLo;
+  const idx = lo & EVAL_CACHE_MASK;
+  if (evalScores[idx] !== EVAL_CACHE_EMPTY && evalKeysLo[idx] === lo && evalKeysHi[idx] === board.hashHi) {
+    return evalScores[idx]!;
+  }
+  const score = evaluateClassicalFresh(board);
+  evalKeysLo[idx] = lo;
+  evalKeysHi[idx] = board.hashHi;
+  evalScores[idx] = score;
+  return score;
+}
+
+/** Classical evaluation computed from the board without the cache. */
+export function evaluateClassicalFresh(board: Board): number {
   const bbLo = board.bbLo;
   const bbHi = board.bbHi;
   let mg = board.mgPsq;

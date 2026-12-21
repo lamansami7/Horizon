@@ -1067,7 +1067,9 @@ export function searchPosition(
   onInfo?: SearchInfo,
 ): EngineResult {
   if (options.nnue !== undefined) setNnueEnabled(options.nnue);
-  if (options.nnueBlend !== undefined) setNnueBlend(options.nnueBlend);
+  // nnueBlend is the classical weight (0 = pure NNUE); the runtime blend is
+  // the NNUE weight (1 = pure NNUE), so translate at this boundary.
+  if (options.nnueBlend !== undefined) setNnueBlend(1 - options.nnueBlend);
   const search = new HorizonSearch(fen, options.position);
   return search.analyze(options, onInfo);
 }
