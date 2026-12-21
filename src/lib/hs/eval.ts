@@ -43,7 +43,7 @@ for (let i = 0; i < 8; i++) {
 }
 
 const FILE_A_LO = FILE_LO[0]!;
-const FILE_H_LO = FILE_HI[7]!;
+const FILE_H_LO = FILE_LO[7]!;
 const FILE_A_HI = FILE_HI[0]!;
 const FILE_H_HI = FILE_HI[7]!;
 
@@ -155,6 +155,12 @@ function pawnAttacks(pLo: number, pHi: number, color: number): void {
   }
 }
 
+/** Pawn attacks of a pawn bitboard, split into lo/hi words (exported for tests). */
+export function pawnAttackBits(pLo: number, pHi: number, color: number): [number, number] {
+  pawnAttacks(pLo, pHi, color);
+  return [paLo, paHi];
+}
+
 // 16-bit population count lookup (two lookups per 32-bit word).
 const POP16 = new Uint8Array(65536);
 for (let i = 1; i < 65536; i++) POP16[i] = POP16[i >> 1]! + (i & 1);
@@ -169,7 +175,8 @@ function pop2(lo: number, hi: number): number {
 
 function kingDanger(units: number): number {
   if (units <= 0) return 0;
-  let d = Math.floor((units * units) / 128);
+  // Integer floor of units^2 / 128 (units is a small non-negative integer).
+  let d = (units * units) >> 7;
   if (d > 500) d = 500;
   return d;
 }
@@ -244,11 +251,6 @@ export function evaluateClassical(board: Board): number {
     if (((CONN_LO[sq]! & wPawnLo) | (CONN_HI[sq]! & wPawnHi)) !== 0) {
       mg += 6;
       eg += 10;
-    } else if (
-      ((PAWN_ATT_LO[64 + sq]! & wPawnLo) | (PAWN_ATT_HI[64 + sq]! & wPawnHi)) !== 0
-    ) {
-      mg += 4;
-      eg += 6;
     }
   }
   pLo = bPawnLo;
@@ -285,11 +287,6 @@ export function evaluateClassical(board: Board): number {
     if (((CONN_LO[sq]! & bPawnLo) | (CONN_HI[sq]! & bPawnHi)) !== 0) {
       mg -= 6;
       eg -= 10;
-    } else if (
-      ((PAWN_ATT_LO[sq]! & bPawnLo) | (PAWN_ATT_HI[sq]! & bPawnHi)) !== 0
-    ) {
-      mg -= 4;
-      eg -= 6;
     }
   }
 

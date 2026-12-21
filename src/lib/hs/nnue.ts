@@ -126,6 +126,8 @@ let model: NnueModel | null = null;
 let modelError = "";
 let modelLoaded = false;
 let enabled = false;
+// Cached result of `enabled && model !== null` so hot paths can test one flag.
+let active = false;
 // Bumped whenever the active model or the enabled state changes. Boards record
 // the generation of their accumulators so a stale board is refreshed instead
 // of being read with wrong values.
@@ -142,6 +144,7 @@ export function getNnueModel(): NnueModel | null {
     const res = decodeNnueModel({ meta: NNUE_MODEL_META, b64: NNUE_MODEL_B64 });
     model = res.model;
     modelError = res.error;
+    active = enabled && model !== null;
   }
   return model;
 }
@@ -154,6 +157,7 @@ export function installNnueModel(encoded: NnueEncodedModel): boolean {
   modelError = res.error;
   accGeneration++;
   if (!model) enabled = false;
+  active = enabled && model !== null;
   return model !== null;
 }
 
@@ -165,11 +169,12 @@ export function setNnueEnabled(flag: boolean): void {
     accGeneration++;
   }
   enabled = flag;
+  active = flag && model !== null;
 }
 
 /** True when neural evaluation is requested and a valid model is loaded. */
 export function nnueActive(): boolean {
-  return enabled && getNnueModel() !== null;
+  return active;
 }
 
 export function nnueStatus(): {

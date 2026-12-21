@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Board, START_FEN, moveToUci } from "./board";
-import { evaluate, evaluateClassical, KING_ZONE_HI, KING_ZONE_LO } from "./eval";
+import { evaluate, evaluateClassical, KING_ZONE_HI, KING_ZONE_LO, pawnAttackBits } from "./eval";
 import {
   decodeNnueModel,
   getNnueModel,
@@ -11,6 +11,7 @@ import {
 } from "./nnue";
 import { NNUE_MODEL_B64, NNUE_MODEL_META } from "./nnue_weights";
 import { searchPosition, seeCapture } from "./search";
+import { allocateMoveTime } from "./time";
 
 function perft(board: Board, depth: number): number {
   if (depth === 0) return 1;
@@ -159,6 +160,38 @@ describe("Horizon board and move generation", () => {
     expect(new Board("8/8/8/8/8/8/4K3/4k1N1 w - - 0 1").isInsufficientMaterial()).toBe(true);
     expect(new Board("8/8/8/8/8/8/4K3/4k1R1 w - - 0 1").isInsufficientMaterial()).toBe(false);
     expect(new Board("8/8/8/8/8/8/4K3/3bk1N1 w - - 0 1").isInsufficientMaterial()).toBe(false);
+    // Bishops only: same square colour cannot mate, opposite colours can.
+    expect(new Board("4k3/8/8/8/8/8/1b6/4K1B1 w - - 0 1").isInsufficientMaterial()).toBe(true);
+    expect(new Board("4k3/8/8/8/8/8/2b5/4K1B1 w - - 0 1").isInsufficientMaterial()).toBe(false);
+  });
+
+  it("ignores an en passant square that has no pawn to capture", () => {
+    const bogus = new Board("4k3/8/8/8/3p4/8/8/4K3 b - e3 0 1");
+    expect(bogus.legalMoves().map(moveToUci)).not.toContain("d4e3");
+    const real = new Board("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3");
+    expect(real.legalMoves().map(moveToUci)).toContain("e5d6");
+  });
+
+  it("does not hash an en passant square that no enemy pawn can capture", () => {
+    // After 1.e4 no black pawn can take on e3, so 1.e4 Nf6 2.Nf3 Ng8 3.Ng1
+    // returns to the same position (same legal moves) for a second time.
+    const board = new Board(START_FEN);
+    const play = (uci: string) => {
+      const move = board.legalMoves().find((m) => moveToUci(m) === uci);
+      expect(move).toBeDefined();
+      expect(board.makeMove(move!)).toBe(true);
+    };
+    play("e2e4");
+    play("g8f6");
+    play("g1f3");
+    play("f6g8");
+    expect(board.isRepetition()).toBe(false);
+    play("f3g1");
+    expect(board.isRepetition()).toBe(true);
+    // A capturable ep square must still give a different key.
+    const withEp = new Board("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq d6 0 3");
+    const withoutEp = new Board("rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w KQkq - 0 3");
+    expect(withEp.hashLo === withoutEp.hashLo && withEp.hashHi === withoutEp.hashHi).toBe(false);
   });
 });
 
@@ -550,5 +583,167 @@ describe("Horizon static exchange evaluation", () => {
     const { score, unchanged } = captureScore("4k3/8/1p6/2p5/3P4/8/8/4K3 w - - 0 1", "d4c5");
     expect(score).toBe(0);
     expect(unchanged).toBe(true);
+  });
+});
+
+describe("Horizon evaluation accuracy", () => {
+  it("does not wrap pawn attacks from the h-file to the a-file", () => {
+    const lone = (sq: number): [number, number] =>
+      sq < 32 ? [1 << sq, 0] : [0, 1 << (sq - 32)];
+    // White h2 attacks only g3 (sq 22); the old mask also added a4 (sq 24).
+    let [lo, hi] = pawnAttackBits(...lone(15), 0);
+    expect(lo).toBe(1 << 22);
+    expect(hi).toBe(0);
+    // White h4 attacks only g5 (sq 38).
+    [lo, hi] = pawnAttackBits(...lone(31), 0);
+    expect(lo).toBe(0);
+    expect(hi).toBe(1 << (38 - 32));
+    // Black h4 attacks only g3 (sq 22).
+    [lo, hi] = pawnAttackBits(...lone(31), 1);
+    expect(lo).toBe(1 << 22);
+    expect(hi).toBe(0);
+    // Black h7 attacks only g6 (sq 46).
+    [lo, hi] = pawnAttackBits(...lone(55), 1);
+    expect(lo).toBe(0);
+    expect(hi).toBe(1 << (46 - 32));
+  });
+
+  it("scores mirrored positions the same within rounding", () => {
+    const mirror = (fen: string): string => {
+      const parts = fen.trim().split(/\s+/);
+      const rows = parts[0]!
+        .split("/")
+        .reverse()
+        .map((row) => {
+          let out = "";
+          for (const ch of row) {
+            if (ch >= "1" && ch <= "8") out += ch;
+            else out += ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase();
+          }
+          return out;
+        });
+      const rights =
+        parts[2] === "-"
+          ? "-"
+          : parts[2]!
+              .split("")
+              .map((ch) => (ch === ch.toUpperCase() ? ch.toLowerCase() : ch.toUpperCase()))
+              .join("");
+      const ep = parts[3] === "-" ? "-" : `${parts[3]!.charAt(0)}${9 - Number(parts[3]!.charAt(1))}`;
+      const side = parts[1] === "w" ? "b" : "w";
+      return `${rows.join("/")} ${side} ${rights} ${ep} ${parts[4] ?? "0"} ${parts[5] ?? "1"}`;
+    };
+    const board = new Board(START_FEN);
+    let s = 20261221;
+    const next = () => {
+      s = (Math.imul(s, 1103515245) + 12345) & 0x7fffffff;
+      return s / 0x80000000;
+    };
+    let checked = 0;
+    for (let i = 0; i < 60; i++) {
+      const legal = board.legalMoves();
+      if (!legal.length) {
+        board.loadFen(START_FEN);
+        continue;
+      }
+      expect(board.makeMove(legal[Math.floor(next() * legal.length)]!)).toBe(true);
+      if (i % 3 !== 2) continue;
+      const fen = board.fen();
+      const a = evaluateClassical(new Board(fen));
+      const b = evaluateClassical(new Board(mirror(fen)));
+      expect(Math.abs(a - b)).toBeLessThanOrEqual(1);
+      checked++;
+    }
+    expect(checked).toBeGreaterThan(10);
+  });
+});
+
+describe("Horizon rules edge cases", () => {
+  it("gives checkmate priority over the fifty-move draw", () => {
+    const mate = searchPosition("7k/8/5K2/8/8/8/8/6Q1 w - - 99 80", {
+      movetime: 800,
+      depth: 4,
+      multipv: 1,
+      fresh: true,
+    });
+    expect(mate.bestMove).toBe("g1g7");
+    expect(mate.candidates[0]?.mate).toBe(1);
+    const drawn = searchPosition("7k/8/5K2/8/8/8/8/R7 w - - 99 80", {
+      movetime: 800,
+      depth: 4,
+      multipv: 1,
+      fresh: true,
+    });
+    // No mate here: every move fills the fifty-move clock and draws.
+    expect(drawn.candidates[0]?.mate ?? null).toBeNull();
+    expect(drawn.candidates[0]?.scoreCp).toBe(0);
+  });
+
+  it("always returns legal principal variations after table reuse", () => {
+    // A deep search fills the shared PV scratch tables first.
+    searchPosition("r1bq1rk1/pp2bppp/2n1pn2/2pp4/3P4/2PBPN2/PP1N1PPP/R1BQ1RK1 w - - 0 8", {
+      movetime: 3000,
+      depth: 6,
+      multipv: 1,
+      fresh: true,
+    });
+    const fens = [
+      "6k1/8/8/8/8/8/5q2/4K1N1 w - - 0 1",
+      "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+      "8/8/8/4k3/8/8/4K3/7R b - - 0 1",
+      "7k/8/5K2/8/8/8/8/6Q1 w - - 99 80",
+      "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    ];
+    for (const fen of fens) {
+      for (const multipv of [1, 2]) {
+        const res = searchPosition(fen, { movetime: 100, depth: 4, multipv, fresh: false });
+        expect(res.candidates.length).toBeGreaterThan(0);
+        for (const line of res.candidates) {
+          const b = new Board(fen);
+          for (const uci of line.pv) {
+            const move = b.legalMoves().find((m) => moveToUci(m) === uci);
+            expect(move, `${fen} pv ${line.pv.join(" ")}`).toBeDefined();
+            expect(b.makeMove(move!)).toBe(true);
+          }
+        }
+      }
+    }
+  });
+
+  it("reports real scores when time expires before depth one completes", () => {
+    const fen = "qqqqkqqq/8/8/8/8/8/8/QQQQKQQQ w - - 0 1";
+    const legal = new Set(new Board(fen).legalMoves().map(moveToUci));
+    const res = searchPosition(fen, { movetime: 1, depth: 64, multipv: 2 });
+    expect(legal.has(res.bestMove)).toBe(true);
+    expect(res.candidates.length).toBeGreaterThan(0);
+    for (let i = 0; i < res.candidates.length; i++) {
+      const c = res.candidates[i]!;
+      expect(c.mate === null || Math.abs(c.mate) < 100).toBe(true);
+      if (c.scoreCp !== null) expect(Math.abs(c.scoreCp)).toBeLessThan(5000);
+      if (i > 0) {
+        expect((res.candidates[i - 1]!.scoreCp ?? 0) >= (c.scoreCp ?? 0)).toBe(true);
+      }
+    }
+  });
+});
+
+describe("Horizon time management", () => {
+  it("allocates move time from a clock and increment", () => {
+    expect(allocateMoveTime({ movetime: 250, wtime: 1000 }, true)).toBe(250);
+    expect(allocateMoveTime({ wtime: 60000 }, true)).toBe(2000);
+    expect(allocateMoveTime({ btime: 60000 }, true)).toBe(1000);
+    expect(allocateMoveTime({ wtime: 60000, winc: 100 }, true)).toBe(2080);
+    expect(allocateMoveTime({ btime: 10000, binc: 0, movestogo: 10 }, false)).toBe(1000);
+    expect(allocateMoveTime({ wtime: 100, winc: 500 }, true)).toBe(50);
+    expect(allocateMoveTime({ wtime: 20 }, true)).toBe(1);
+    expect(allocateMoveTime({ wtime: 0 }, true)).toBe(1);
+    expect(allocateMoveTime({}, true)).toBe(1000);
+  });
+
+  it("uses the clock when a search has no fixed movetime", () => {
+    const legal = new Set(new Board(START_FEN).legalMoves().map(moveToUci));
+    const res = searchPosition(START_FEN, { wtime: 2000, winc: 0, depth: 64, multipv: 1 });
+    expect(res.elapsedMs).toBeLessThan(1500);
+    expect(legal.has(res.bestMove)).toBe(true);
   });
 });
