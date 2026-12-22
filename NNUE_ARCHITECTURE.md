@@ -6,14 +6,22 @@ implemented on branch `freebuff/05bf43e05a2bf3d2b46bc13d` on top of commit
 Stockfish 19 appears only as an offline numeric teacher and test opponent; its
 binary and all data stay in the ignored `.anchors/` folder.
 
+**December 22, 2026 update.** The runtime now uses fused accumulator updates
+and frame swapping (`nnueMoveAcc`), lazy accumulator/cache allocation, and
+network-equivalent training dedupe. The diagram and details below are updated
+for that implementation; older compatibility helpers (`nnueSlotSize`,
+`nnueSaveAcc`, `nnueRestoreAcc`, `nnueCacheClear`) remain exported but are not
+used in the search hot path.
+
 ## 1. Overview
 
 ```
 Board (bitboards + Zobrist)
   |  makeMove / unmakeMove
-  |  placePiece / removePiece -> addPieceToAcc (incremental, both perspectives)
+  |  nnueMoveAcc(parent, child) + frame swap; refresh affected bucket on king move
+  |  loadFen / setPosition -> refreshAcc when active
   v
-Board.acc: Int16Array[2 * hidden]         Board.undoAcc: MAX_HISTORY * 2 * hidden
+Board.acc: current Int16Array[2 * hidden]   undoAcc: lazily allocated frame references
   |
   v
 nnueEvaluate(board)  -- exact 2^18 cache keyed by Zobrist lo/hi --> score (residual cp)
@@ -78,9 +86,11 @@ evaluate(board):
   - Quantization error on the trained validation split was < 0.1 cp.
 - Accumulator stride is the model's `hidden` (not a fixed 128):
   `acc[0..h)` is white's perspective, `acc[h..2h)` is black's perspective.
-  `nnueSlotSize() = 2 * h`. `Board.undoAcc` is allocated as
-  `MAX_HISTORY * nnueSlotSize()` and `nnueSaveAcc`/`nnueRestoreAcc` copy only
-  the active slot (manual loop, no per-move view allocation).
+  `Board` swaps preallocated `Int16Array` frames on make/unmake and lazily
+  allocates one frame per history slot used, up to `MAX_HISTORY`. The fused
+  update applies remove/add/capture in one pass. A king move that changes an
+  own-king bucket rebuilds only that perspective. `nnueSlotSize`,
+  `nnueSaveAcc` and `nnueRestoreAcc` remain exported for compatibility/tests.
 - A generation counter (`nnueGeneration()`) is bumped by `setNnueEnabled(true)`
   and `installNnueModel`. `Board.accGen` stores the generation an accumulator
   was built for; `makeMove` and `nnueEvaluate` refresh a stale board
@@ -89,7 +99,9 @@ evaluate(board):
 ## 4. Evaluation cache
 
 - `nnueEvaluate` keeps a direct-mapped exact cache of `2^18` entries (3 MiB:
-  two Int32 Zobrist key halves + one Int32 score, `EMPTY = 0x7fffffff`).
+  two Int32 Zobrist key halves + one Int32 score, `EMPTY = 0x7fffffff`),
+  allocated lazily on the first NNUE evaluation so classical mode does not
+  reserve it.
   Keys are the board's full Zobrist pair `hashLo`/`hashHi` (piece placement,
   side to move, castling, en-passant file).
 - Cached values are raw network outputs (cp). For residual models the
@@ -128,14 +140,14 @@ All scripts run with Bun (`scripts/nnue-*.mjs`, original code):
 | Script | Role |
 | --- | --- |
 | `nnue-core.mjs` | Shared feature extraction (`featuresFromFen`), `kingBucket`, `mirrorFen`, float/integer reference forward passes, quantization, checksum, base64 encode, model + TS module renderer. |
-| `nnue-train.mjs` | Loads JSONL `{game, ply, fen, cp}`, drops bad rows and `|cp| > 1500`, exact-FEN dedupe, game-level train/validation split (75/25 by game groups), optional mirror augmentation, full-batch/minibatch Adam with cosine LR, MSE or Huber loss, optional balanced-position sample weights, early stopping with patience, best-checkpoint selection (`--select rmse` or `weighted`), float and integer validation metrics on the full validation split (`--val-cap N` caps it; default 0 = full; earlier runs used the old built-in 20,000 cap), writes `config.json`, `dataset.json`, `history.jsonl`, `checkpoint.bin`, `checkpoint.json`, `metrics.json`, `val.jsonl`. |
-| `nnue-export.mjs` | Quantizes a checkpoint, re-measures integer validation RMSE on the full run validation split, adds metadata and writes a model module (`--out`, `--name`, `--residual-scale`). |
+| `nnue-train.mjs` | Loads JSONL `{game, ply, fen, cp[, teacher]}`, drops bad rows and `|cp| > 1500`, deduplicates by feature-equivalent key under the selected mirror policy, requires unique game ids and a label teacher, splits by whole game id, tracks teacher provenance, fills missing teacher fields from `--teacher` while rejecting conflicting values, validates config, packs features in `Uint16Array`, trains with Adam/cosine LR and optional mirror/Huber/balanced weighting/patience, and exports residual/blend metadata. |
+| `nnue-export.mjs` | Quantizes a checkpoint, re-measures integer validation RMSE on the full run validation split, adds teacher/blend/residual metadata and writes a model module (`--out`, `--name`, `--residual-scale`). |
 | `nnue-validate.mjs` | End-to-end validation: metadata/corruption checks, trainer/runtime agreement, accumulator consistency through castling/en-passant/promotions/null moves/unmake, antisymmetry, colour reversal, fallback, cache behaviour, synthetic v1/v2/v3 (1/6/16/64 bucket) models, bucket geometry on 512 cases (including the 1-bucket always-0 contract), optional float-checkpoint vs int comparison, agreement with classical and fixed-depth speed. |
-| `nnue-eval.mjs` | Holdout evaluation: drops holdout FENs that appear in the given training files, reports dropped/kept counts, evaluates classical/models/blends/residual scales with RMSE, MAE, bias, sign accuracy, bands and quiet band; `--write-clean` saves the disjoint subset. |
+| `nnue-eval.mjs` | Holdout evaluation: requires development files via `--train` (or explicit `--allow-overlap`), rejects reused game ids, filters network-equivalent exposed positions, and evaluates the actual runtime model/blend with RMSE, MAE, bias, sign accuracy, bands and quiet band; `--write-clean` saves the clean subset. |
 | `nnue-speed.mjs` | Paired fixed-depth NPS benchmark for classical and model specs, with optional make/unmake microbenchmark. |
 | `nnue-sf-label.mjs` | Development helper: labels JSONL FENs with Stockfish 19 search (`--depth`/`--nodes`) or Stockfish static evaluation (`--static 1`). Sharding and `--cap`. |
 | `nnue-sf-data.mjs` | Development helper: generates positions from Stockfish depth-8 self-play games over 26 openings with random early deviations. |
-| `nnue-engine-server.mjs` + `nnue-match.mjs` | Two-process match harness: each side runs in its own process (own TT and caches), 48 paired openings with both colours (96 distinct pairs, so even `GAMES=96 SHARDS=2` has no repeated pair), fixed time (`TIME_MS`) or fixed depth (`DEPTH`), optional `--model`, `--blend`, JSON + log output. |
+| `nnue-engine-server.mjs` + `nnue-match.mjs` | Two-process match harness: each side runs in its own process (own TT and caches), 50 distinct paired openings, fixed time (`TIME_MS`) or fixed depth (`DEPTH`), optional `--model`, `--blend`, `fresh` at each player's first move, hard-fails illegal paths, JSON + log output. `scripts/match-summary.mjs` sums shards with pair-aware intervals. |
 
 Training details:
 

@@ -9,7 +9,6 @@
 import type { Candidate, EngineResult } from "../engine";
 import {
   BISHOP,
-  BLACK,
   Board,
   FLAG_CAPTURE,
   FLAG_EP,
@@ -29,7 +28,6 @@ import {
   PAWN_ATT_LO,
   RAY_HI,
   RAY_LO,
-  colorOf,
   moveFlags,
   moveFrom,
   movePromo,
@@ -39,8 +37,8 @@ import {
   typeOf,
   type HistorySeed,
 } from "./board";
-import { evaluate as evaluate } from "./eval";
-import { nnueActive, setNnueBlend, setNnueEnabled } from "./nnue";
+import { evaluate, isKpkDraw } from "./eval";
+import { getNnueBlend, getNnueModel, nnueActive, setNnueBlend, setNnueEnabled } from "./nnue";
 import { allocateMoveTime } from "./time";
 
 const INF = 32000;
@@ -62,9 +60,11 @@ export type HorizonAnalyzeOptions = {
   multipv?: number;
   position?: HistorySeed;
   fresh?: boolean;
+  /** Transposition table capacity in MiB. Default 26; 13 for low-memory workers. */
+  hashMb?: 13 | 26 | 52;
   /** Enable neural evaluation for this and later searches (classical stays the default). */
   nnue?: boolean;
-  /** Classical weight (0..1) when blending NNUE with classical evaluation; default 0 (pure NNUE). Only used with nnue. */
+  /** Classical weight (0..1); 0 = pure NNUE. Omit to use the configured blend. */
   nnueBlend?: number;
 };
 
@@ -81,20 +81,30 @@ export type SearchInfo = (result: EngineResult) => void;
 // it between moves, so a position seen on the previous move is still available
 // at the start of the next search. Callers that need a clean table pass
 // `fresh: true`.
-const TT_SIZE = 1 << 21;
-const TT_MASK = TT_SIZE - 1;
+const MOVE_MASK = (1 << 20) - 1;
 const TT_EXACT = 1;
 const TT_LOWER = 2;
 const TT_UPPER = 3;
 
-class TranspositionTable {
-  private readonly keys = new Uint32Array(TT_SIZE);
-  private readonly moves = new Int32Array(TT_SIZE);
-  private readonly scores = new Int16Array(TT_SIZE);
-  private readonly depths = new Int8Array(TT_SIZE);
-  private readonly flags = new Uint8Array(TT_SIZE);
-  private readonly gens = new Uint8Array(TT_SIZE);
+export class TranspositionTable {
+  private readonly mask: number;
+  private readonly keys: Uint32Array;
+  private readonly moves: Int32Array;
+  private readonly scores: Int16Array;
+  private readonly metadata: Uint16Array;
+  private readonly gens: Uint8Array;
   private generation = 1;
+
+  constructor(readonly hashMb: 13 | 26 | 52 = 26) {
+    if (hashMb !== 13 && hashMb !== 26 && hashMb !== 52) throw new Error("Invalid hash size");
+    const size = (hashMb / 13) * (1 << 20);
+    this.mask = size - 1;
+    this.keys = new Uint32Array(size);
+    this.moves = new Int32Array(size);
+    this.scores = new Int16Array(size);
+    this.metadata = new Uint16Array(size);
+    this.gens = new Uint8Array(size);
+  }
 
   // Result of the last probe, kept in fields so probing does not allocate.
   move = 0;
@@ -116,17 +126,21 @@ class TranspositionTable {
     }
   }
 
-  probe(lo: number, hi: number, ply: number): boolean {
-    const idx = lo & TT_MASK;
-    if (this.gens[idx] === 0 || this.keys[idx] !== hi >>> 0) return false;
+  probe(lo: number, hi: number, ply: number, halfmove: number): boolean {
+    const idx = lo & this.mask;
+    if (!this.gens[idx] || this.keys[idx] !== hi >>> 0) return false;
+    const packed = this.moves[idx]!;
+    if (((packed ^ lo) & ~MOVE_MASK) !== 0) return false;
+    const meta = this.metadata[idx]!;
     const stored = this.scores[idx]!;
     let score = stored;
     if (stored >= MATE_BOUND) score = stored - ply;
     else if (stored <= -MATE_BOUND) score = stored + ply;
-    this.move = this.moves[idx]!;
+    this.move = packed & MOVE_MASK;
     this.score = score;
-    this.depth = this.depths[idx]!;
-    this.flag = this.flags[idx]!;
+    this.depth = (meta >> 2) & 127;
+    // Same legal moves but a different draw horizon: use only the move.
+    this.flag = (meta >> 9) === Math.min(127, halfmove) ? meta & 3 : 0;
     return true;
   }
 
@@ -138,19 +152,22 @@ class TranspositionTable {
     flag: number,
     move: number,
     ply: number,
+    halfmove: number,
   ): void {
-    const idx = lo & TT_MASK;
+    const idx = lo & this.mask;
     const key = hi >>> 0;
     const occupied = this.gens[idx] !== 0;
-    if (occupied && this.keys[idx] === key) {
-      const oldDepth = this.depths[idx]!;
+    const meta = this.metadata[idx]!;
+    const oldDepth = (meta >> 2) & 127;
+    const oldFlag = meta & 3;
+    if (occupied && this.keys[idx] === key && ((this.moves[idx]! ^ lo) & ~MOVE_MASK) === 0 && (meta >> 9) === Math.min(127, halfmove)) {
       if (oldDepth > depth + 1) return;
-      if (oldDepth === depth && this.flags[idx] === TT_EXACT && flag !== TT_EXACT) return;
+      if (oldDepth === depth && oldFlag === TT_EXACT && flag !== TT_EXACT) return;
     } else if (
       occupied &&
       this.gens[idx] === this.generation &&
-      this.depths[idx]! > depth + 2 &&
-      this.flags[idx] === TT_EXACT
+      oldDepth > depth + 2 &&
+      oldFlag === TT_EXACT
     ) {
       return;
     }
@@ -160,14 +177,17 @@ class TranspositionTable {
     stored = Math.max(-32767, Math.min(32767, stored));
     this.gens[idx] = this.generation;
     this.keys[idx] = key;
-    this.moves[idx] = move;
+    // The index supplies at least 20 bits. Store the remaining 12 above
+    // the encoded move, retaining the full key without growing the table.
+    this.moves[idx] = (lo & ~MOVE_MASK) | move;
     this.scores[idx] = stored;
-    this.depths[idx] = Math.max(-128, Math.min(127, depth));
-    this.flags[idx] = flag;
+    this.metadata[idx] = (Math.min(127, halfmove) << 9) | (Math.max(0, Math.min(127, depth)) << 2) | flag;
   }
 }
 
-const sharedTT = new TranspositionTable();
+let sharedTT: TranspositionTable | undefined;
+let tableModel: ReturnType<typeof getNnueModel> = null;
+let tableBlend = 0;
 
 /* -------------------------------------------------------------------------- */
 /*                        Static exchange evaluation                          */
@@ -238,6 +258,7 @@ function seeLva(sq: number, side: number): number {
   const pQ = pieceOf(side, QUEEN);
   const diagLo = seeBbLo[pB]! | seeBbLo[pQ]!;
   const diagHi = seeBbHi[pB]! | seeBbHi[pQ]!;
+  let diagonalQueen = -1;
   if ((diagLo | diagHi) !== 0) {
     seeSlider(sq, 2, 3, 6, 7);
     const hBLo = seeAttLo & seeBbLo[pB]!;
@@ -245,7 +266,7 @@ function seeLva(sq: number, side: number): number {
     if ((hBLo | hBHi) !== 0) return firstBit(hBLo, hBHi);
     const hQLo = seeAttLo & seeBbLo[pQ]!;
     const hQHi = seeAttHi & seeBbHi[pQ]!;
-    if ((hQLo | hQHi) !== 0) return firstBit(hQLo, hQHi);
+    if ((hQLo | hQHi) !== 0) diagonalQueen = firstBit(hQLo, hQHi);
   }
   const strLo = seeBbLo[pR]! | seeBbLo[pQ]!;
   const strHi = seeBbHi[pR]! | seeBbHi[pQ]!;
@@ -254,6 +275,7 @@ function seeLva(sq: number, side: number): number {
     const hRLo = seeAttLo & seeBbLo[pR]!;
     const hRHi = seeAttHi & seeBbHi[pR]!;
     if ((hRLo | hRHi) !== 0) return firstBit(hRLo, hRHi);
+    if (diagonalQueen >= 0) return diagonalQueen;
     const hQLo = seeAttLo & seeBbLo[pQ]!;
     const hQHi = seeAttHi & seeBbHi[pQ]!;
     if ((hQLo | hQHi) !== 0) return firstBit(hQLo, hQHi);
@@ -276,11 +298,7 @@ function seeSeq(to: number, side: number, occupant: number): number {
   seeToggle(attacker, from);
   seeToggle(attacker, to);
   const reply = seeSeq(to, side ^ 1, attacker);
-  seeBoard[to] = occupant;
-  seeBoard[from] = attacker;
-  seeToggle(attacker, to);
-  seeToggle(attacker, from);
-  seeToggle(occupant, to);
+  // The exchange has one continuation. The next call copies fresh scratch.
   const diff = gain - reply;
   return diff > 0 ? diff : 0;
 }
@@ -309,7 +327,7 @@ export function seeCapture(board: Board, move: number): number {
   } else {
     const victim = seeBoard[to]!;
     gain = SEE_VALUE[typeOf(victim)]!;
-    seeToggle(victim, to);
+    if (victim) seeToggle(victim, to);
   }
   let placed = attacker;
   if (promo) {
@@ -320,11 +338,6 @@ export function seeCapture(board: Board, move: number): number {
   seeBoard[from] = 0;
   seeBoard[to] = placed;
   seeToggle(placed, to);
-  if (promo) {
-    // The pawn promoted: its bitboard entry was toggled off at `from` and the
-    // promoted piece was toggled on at `to`, which is what we want.
-    seeBoard[from] = 0;
-  }
   return gain - seeSeq(to, us ^ 1, placed);
 }
 
@@ -334,18 +347,6 @@ function isLosingCapture(board: Board, move: number): boolean {
   const victimType = flags & FLAG_EP ? PAWN : typeOf(board.board[moveTo(move)]!);
   const attackerType = typeOf(board.board[moveFrom(move)]!);
   if (SEE_VALUE[attackerType]! <= SEE_VALUE[victimType]!) return false;
-  return seeCapture(board, move) < 0;
-}
-
-/** Same test as isLosingCapture, but promotions still get a full SEE check
- * (used by quiescence, where the attacker/victim shortcut is also exact). */
-function isLosingCaptureQ(board: Board, move: number): boolean {
-  const flags = moveFlags(move);
-  if (!(flags & FLAG_PROMO)) {
-    const victimType = flags & FLAG_EP ? PAWN : typeOf(board.board[moveTo(move)]!);
-    const attackerType = typeOf(board.board[moveFrom(move)]!);
-    if (SEE_VALUE[attackerType]! <= SEE_VALUE[victimType]!) return false;
-  }
   return seeCapture(board, move) < 0;
 }
 
@@ -402,6 +403,7 @@ const sharedHistory = new Int32Array(2 * 4096);
 const sharedCounter = new Int32Array(2 * 4096);
 const sharedMoveStack = new Int32Array(MAX_PLY);
 const sharedEvalStack = new Int32Array(MAX_PLY + 2);
+const sharedCheckStack = new Uint8Array(MAX_PLY);
 const sharedPvTable = new Int32Array(MAX_PLY * MAX_PLY);
 const sharedPvLength = new Int32Array(MAX_PLY);
 const sharedMoveBuf = new Int32Array(MAX_PLY * 256);
@@ -412,12 +414,14 @@ const sharedTmpUsed = new Uint8Array(256);
 
 export class HorizonSearch {
   private readonly board: Board;
-  private readonly tt = sharedTT;
+  private tt!: TranspositionTable;
+  private readonly rootPly: number;
   private readonly killers = sharedKillers;
   private readonly history = sharedHistory;
   private readonly counter = sharedCounter;
   private readonly moveStack = sharedMoveStack;
   private readonly evalStack = sharedEvalStack;
+  private readonly checkStack = sharedCheckStack;
   private readonly pvTable = sharedPvTable;
   private readonly pvLength = sharedPvLength;
   private readonly moveBuf = sharedMoveBuf;
@@ -430,23 +434,29 @@ export class HorizonSearch {
   private deadline = 0;
   private completedDepth = 0;
   private sideToMove = WHITE;
-  private rootFen = "";
   private multiPv = 1;
   private maxDepth = 64;
   private info: SearchInfo | undefined;
 
   constructor(fen: string, position?: HistorySeed) {
     this.board = new Board(fen);
-    this.rootFen = this.board.fen();
+    if (position) this.board.setPosition(fen, position);
     this.sideToMove = this.board.side;
-    if (position) {
-      this.board.setPosition(this.rootFen, position);
-      this.sideToMove = this.board.side;
-    }
-    if (nnueActive()) this.board.refreshAcc();
+    this.rootPly = this.board.histPly;
   }
 
   analyze(options: HorizonAnalyzeOptions, onInfo?: SearchInfo): EngineResult {
+    if (options.nnue !== undefined) setNnueEnabled(options.nnue);
+    if (options.nnueBlend !== undefined) setNnueBlend(1 - options.nnueBlend);
+    const model = nnueActive() ? getNnueModel() : null;
+    const blend = model ? getNnueBlend() : 0;
+    const hashMb = options.hashMb ?? 26;
+    if (sharedTT?.hashMb !== hashMb) sharedTT = new TranspositionTable(hashMb);
+    this.tt = sharedTT;
+    if (options.fresh || model !== tableModel || blend !== tableBlend) this.tt.clear();
+    else this.tt.nextGeneration();
+    tableModel = model;
+    tableBlend = blend;
     const started = performance.now();
     const movetime = Math.max(1, allocateMoveTime(options, this.sideToMove === WHITE));
     const margin = Math.min(30, Math.max(2, Math.floor(movetime * 0.03)));
@@ -461,11 +471,11 @@ export class HorizonSearch {
     this.counter.fill(0);
     this.moveStack.fill(0);
     this.evalStack.fill(0);
+    this.checkStack.fill(0);
     this.pvLength.fill(0);
     // Static evaluation of the root, used by the improving heuristic at ply 2.
     this.evalStack[0] = evaluate(this.board);
-    if (options.fresh) this.tt.clear();
-    else this.tt.nextGeneration();
+    this.checkStack[0] = this.board.inCheck() ? 1 : 0;
 
     const legal = this.board.legalMoves();
     const rootMoves: RootMove[] = legal
@@ -482,7 +492,7 @@ export class HorizonSearch {
       const elapsedMs = performance.now() - started;
       return {
         bestMove: "",
-        scoreText: "—",
+        scoreText: this.board.inCheck() ? "—" : "0.00",
         pv: [],
         candidates: [],
         depth: 0,
@@ -490,6 +500,16 @@ export class HorizonSearch {
         nps: 0,
         elapsedMs: Math.round(elapsedMs),
       };
+    }
+    if (this.board.isDrawByRule() || this.board.isThreefoldRepetition()) {
+      for (const root of rootMoves) {
+        root.score = 0;
+        root.depth = 1;
+        root.pv = [root.move];
+      }
+      const snapshot = this.snapshot(rootMoves, started);
+      this.info?.(snapshot);
+      return snapshot;
     }
 
     // Static scores give every root move a real score even if the clock
@@ -533,11 +553,11 @@ export class HorizonSearch {
         }
         this.completedDepth = depth;
         prevScore = iterScore;
-        const snapshot = this.snapshot(rootMoves, started);
-        this.info?.(snapshot);
+        if (this.info) this.info(this.snapshot(rootMoves, started));
         if (performance.now() >= this.deadline) break;
       }
     } catch (error) {
+      this.board.restoreRoot(this.rootPly);
       if (error !== ABORT) throw error;
     }
 
@@ -805,7 +825,8 @@ export class HorizonSearch {
     const pvNode = beta - alpha > 1;
     if (ply >= MAX_PLY - 2) return evaluate(board);
     if (ply > 0) {
-      if (board.isRepetition()) return 0;
+      if (board.isRepetition(this.rootPly)) return 0;
+      if (board.phase === 0 && isKpkDraw(board)) return 0;
       if (board.isDrawByRule()) {
         // Checkmate on the last move ends the game before a draw can apply.
         if (board.inCheck() && !board.hasLegalMove()) return -MATE + ply;
@@ -813,12 +834,15 @@ export class HorizonSearch {
       }
     }
     const inCheck = inCheckIn ?? board.inCheck();
+    this.checkStack[ply] = inCheck ? 1 : 0;
     if (inCheck && ply < 80) depth++;
     if (depth <= 0) return this.quiesce(alpha, beta, ply, inCheck);
+    if (alpha >= MATE - ply - 1) return MATE - ply - 1;
+    if (beta <= -MATE + ply) return -MATE + ply;
 
     const tt = this.tt;
     let ttMove = 0;
-    if (tt.probe(board.hashLo, board.hashHi, ply)) {
+    if (tt.probe(board.hashLo, board.hashHi, ply, board.halfmove)) {
       ttMove = tt.move;
       if (ply > 0 && tt.depth >= depth) {
         if (tt.flag === TT_EXACT) return tt.score;
@@ -830,11 +854,15 @@ export class HorizonSearch {
     const staticEval = inCheck ? -INF : evaluate(board);
     this.evalStack[ply] = staticEval;
     const improving = !inCheck && ply >= 2 && staticEval > this.evalStack[ply - 2]!;
+    const prevMove = this.moveStack[ply - 1]!;
+    // When the defender just captured to escape check, static material may
+    // be at its worst exactly one move before the sacrifice pays off.
+    const checkCapture = ply > 0 && this.checkStack[ply - 1] === 1 && (moveFlags(prevMove) & FLAG_CAPTURE) !== 0;
 
     // Reverse futility pruning and razoring.
     if (!pvNode && !inCheck && Math.abs(beta) < MATE_BOUND) {
-      if (depth <= 6 && staticEval - 80 * depth >= beta) return staticEval;
-      if (depth <= 2 && staticEval + 260 * depth <= alpha) {
+      if (depth <= 6 && staticEval - 80 * depth >= beta) return board.isStalemateUnchecked() ? 0 : staticEval;
+      if (!checkCapture && depth <= 2 && staticEval + 260 * depth <= alpha) {
         const q = this.quiesce(alpha, beta, ply, inCheck);
         if (q <= alpha) return q;
       }
@@ -857,7 +885,7 @@ export class HorizonSearch {
       board.makeNull();
       const score = -this.negamax(depth - 1 - reduction, -beta, -beta + 1, ply + 1, false);
       board.unmakeNull();
-      if (score >= beta) return score >= MATE_BOUND ? beta : score;
+      if (score >= beta) return board.isStalemateUnchecked() ? 0 : score >= MATE_BOUND ? beta : score;
     }
 
     const offset = ply * 256;
@@ -870,7 +898,6 @@ export class HorizonSearch {
     let legal = 0;
     let quietTried = 0;
     let flag = TT_UPPER;
-    const prevMove = ply > 0 ? this.moveStack[ply - 1]! : 0;
     const futilityBase = staticEval + 100 * depth + 60;
     const lmpLimit = 3 + depth * depth + (improving ? 3 : 0);
     const us = board.side;
@@ -882,11 +909,11 @@ export class HorizonSearch {
       const isQuiet = (flags & CAPTURE_FLAGS) === 0;
       const isCapture = (flags & (FLAG_CAPTURE | FLAG_EP)) !== 0;
 
-      if (isQuiet && !pvNode && !inCheck && legal >= 1 && Math.abs(alpha) < MATE_BOUND) {
-        // Futility pruning.
-        if (depth <= 5 && futilityBase <= alpha) continue;
-        // Late move pruning.
-        if (depth <= 4 && quietTried >= lmpLimit) continue;
+      if (isQuiet && !pvNode && !inCheck && !checkCapture && legal >= 1 && Math.abs(alpha) < MATE_BOUND) {
+        // TT first, then all captures/promotions, then quiets. Once a quiet
+        // is pruned here the rest cannot pass either threshold.
+        if (depth <= 5 && futilityBase <= alpha) break;
+        if (depth <= 4 && quietTried >= lmpLimit) break;
       }
       // Static exchange pruning for losing captures at low depth.
       if (
@@ -972,7 +999,7 @@ export class HorizonSearch {
       return inCheck ? -MATE + ply : 0;
     }
 
-    tt.store(board.hashLo, board.hashHi, depth, bestScore, flag, bestMove, ply);
+    tt.store(board.hashLo, board.hashHi, depth, bestScore, flag, bestMove, ply, board.halfmove);
     return bestScore;
   }
 
@@ -982,7 +1009,8 @@ export class HorizonSearch {
     this.pvLength[ply] = ply;
     const board = this.board;
     if (ply >= MAX_PLY - 2) return evaluate(board);
-    if (board.isRepetition()) return 0;
+    if (board.isRepetition(this.rootPly)) return 0;
+    if (board.phase === 0 && isKpkDraw(board)) return 0;
     if (board.isDrawByRule()) {
       // A checkmate delivered on the move that fills the fifty-move clock wins.
       if ((inCheckIn ?? board.inCheck()) && !board.hasLegalMove()) return -MATE + ply;
@@ -992,7 +1020,7 @@ export class HorizonSearch {
     const inCheck = inCheckIn ?? board.inCheck();
 
     let ttMove = 0;
-    if (this.tt.probe(board.hashLo, board.hashHi, ply)) {
+    if (this.tt.probe(board.hashLo, board.hashHi, ply, board.halfmove)) {
       ttMove = this.tt.move;
       if (this.tt.flag === TT_EXACT) return this.tt.score;
       if (this.tt.flag === TT_LOWER && this.tt.score >= beta) return this.tt.score;
@@ -1008,14 +1036,16 @@ export class HorizonSearch {
       this.scoreMoves(moves, offset, count, ttMove, ply);
       bestScore = -INF;
     } else {
+      if (board.isStalemateUnchecked()) return 0;
       const standPat = evaluate(board);
       if (standPat >= beta) {
-        this.tt.store(board.hashLo, board.hashHi, 0, standPat, TT_LOWER, ttMove, ply);
+        this.tt.store(board.hashLo, board.hashHi, 0, standPat, TT_LOWER, ttMove, ply, board.halfmove);
         return standPat;
       }
       if (standPat > alpha) alpha = standPat;
       bestScore = standPat;
-      if (standPat + 950 < alpha) return standPat;
+      const canPromote = board.side === WHITE ? board.bbHi[PAWN]! & 0xff0000 : board.bbLo[8 | PAWN]! & 0xff00;
+      if (!canPromote && standPat + 950 < alpha) return standPat;
       count = board.genMoves(moves, offset, true);
       this.scoreMoves(moves, offset, count, ttMove, ply);
     }
@@ -1031,7 +1061,7 @@ export class HorizonSearch {
           const victim = flags & FLAG_EP ? PAWN : typeOf(board.board[moveTo(move)]!);
           if (bestScore + PIECE_VALUE[victim]! + 160 < alpha) continue;
         }
-        if (isLosingCaptureQ(board, move)) continue;
+        if (isLosingCapture(board, move)) continue;
       }
       if (!board.makeMove(move)) continue;
       legal++;
@@ -1045,14 +1075,18 @@ export class HorizonSearch {
       if (score > alpha) {
         alpha = score;
         this.pvTable[ply * MAX_PLY + ply] = move;
-        this.pvLength[ply] = ply + 1;
+        const childLength = this.pvLength[ply + 1]!;
+        for (let index = ply + 1; index < childLength; index++) {
+          this.pvTable[ply * MAX_PLY + index] = this.pvTable[(ply + 1) * MAX_PLY + index]!;
+        }
+        this.pvLength[ply] = childLength;
         if (alpha >= beta) break;
       }
     }
 
     if (inCheck && legal === 0) return -MATE + ply;
     const flag = bestScore >= beta ? TT_LOWER : bestScore > alphaOrig ? TT_EXACT : TT_UPPER;
-    this.tt.store(board.hashLo, board.hashHi, 0, bestScore, flag, bestMove, ply);
+    this.tt.store(board.hashLo, board.hashHi, 0, bestScore, flag, bestMove, ply, board.halfmove);
     return bestScore;
   }
 }
@@ -1066,10 +1100,6 @@ export function searchPosition(
   options: HorizonAnalyzeOptions,
   onInfo?: SearchInfo,
 ): EngineResult {
-  if (options.nnue !== undefined) setNnueEnabled(options.nnue);
-  // nnueBlend is the classical weight (0 = pure NNUE); the runtime blend is
-  // the NNUE weight (1 = pure NNUE), so translate at this boundary.
-  if (options.nnueBlend !== undefined) setNnueBlend(1 - options.nnueBlend);
   const search = new HorizonSearch(fen, options.position);
   return search.analyze(options, onInfo);
 }

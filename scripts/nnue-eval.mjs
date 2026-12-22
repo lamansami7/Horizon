@@ -1,9 +1,7 @@
 // Evaluate NNUE models and blends on a labelled JSONL holdout.
 //
-// Drops every holdout FEN that appears in any training file (exact FEN string
-// match) unless --allow-overlap is set, so the reported metrics are measured
-// on positions never seen in training. Writes a clean holdout with
-// --write-clean.
+// Supply all training AND validation sources via --train. Reject reused game
+// ids and drop feature-equivalent positions. --allow-overlap is exploratory.
 //
 // Usage:
 //   bun scripts/nnue-eval.mjs --val .anchors/nnue2/data/holdout-static.jsonl \
@@ -17,8 +15,9 @@
 // model's metadata blend is NOT applied here; pass it explicitly).
 import { readFileSync, writeFileSync } from "node:fs";
 import { Board } from "../src/lib/horizon/board.ts";
-import { evaluateClassicalFresh } from "../src/lib/horizon/eval.ts";
-import { installNnueModel, nnueEvaluate, setNnueBlend, setNnueEnabled } from "../src/lib/horizon/nnue.ts";
+import { evaluate } from "../src/lib/horizon/eval.ts";
+import { installNnueModel, setNnueBlend, setNnueEnabled } from "../src/lib/horizon/nnue.ts";
+import { featureKey, gameKey } from "./nnue-core.mjs";
 
 function arg(name, def) {
   const i = process.argv.indexOf("--" + name);
@@ -30,6 +29,7 @@ const trainFiles = String(arg("train", "")).split(",").filter(Boolean);
 const writeClean = arg("write-clean", "");
 const outFile = arg("out", "");
 const allowOverlap = process.argv.includes("--allow-overlap");
+if (!allowOverlap && !trainFiles.length) throw new Error("Supply --train with development data or explicitly use --allow-overlap");
 const specs = String(arg("specs", "classical=classical"))
   .split(",")
   .filter(Boolean)
@@ -48,13 +48,13 @@ const specs = String(arg("specs", "classical=classical"))
 
 // --- Load training FEN set -------------------------------------------------
 const trainFens = new Set();
+const trainGames = new Set();
 for (const f of trainFiles) {
   for (const line of readFileSync(f, "utf8").split("\n")) {
     if (!line.trim()) continue;
-    try {
-      const r = JSON.parse(line);
-      if (typeof r.fen === "string") trainFens.add(r.fen);
-    } catch {}
+    const rec = JSON.parse(line);
+    trainFens.add(featureKey(rec.fen));
+    if (!allowOverlap) trainGames.add(gameKey(rec.game));
   }
 }
 
@@ -62,14 +62,15 @@ for (const f of trainFiles) {
 const all = [];
 for (const line of readFileSync(valPath, "utf8").split("\n")) {
   if (!line.trim()) continue;
-  try {
-    const r = JSON.parse(line);
-    if (typeof r.fen === "string" && Number.isFinite(r.cp)) all.push(r);
-  } catch {}
+  const rec = JSON.parse(line);
+  if (typeof rec.fen !== "string" || !Number.isFinite(rec.cp)) throw new Error("Invalid holdout row");
+  if (!allowOverlap && trainGames.has(gameKey(rec.game))) throw new Error(`Overlapping game id: ${rec.game}`);
+  all.push(rec);
 }
-const overlap = allowOverlap || trainFens.size === 0 ? 0 : all.filter((r) => trainFens.has(r.fen)).length;
-const data =
-  allowOverlap || trainFens.size === 0 ? all : all.filter((r) => !trainFens.has(r.fen));
+const data = allowOverlap ? all : all.filter(rec => !trainFens.has(featureKey(rec.fen)));
+const overlap = all.length - data.length;
+if (!data.length) throw new Error("No holdout positions after filtering");
+if (allowOverlap) console.warn("Exploratory evaluation: overlap checks disabled");
 const games = new Set(data.map((r) => r.game)).size;
 console.log(
   `holdout=${valPath} raw=${all.length} droppedOverlap=${overlap} kept=${data.length} games=${games} trainFens=${trainFens.size}`,
@@ -79,41 +80,20 @@ if (writeClean) {
   console.log(`clean holdout written to ${writeClean}`);
 }
 
-// --- Precompute classical scores once --------------------------------------
-const rows = [];
-setNnueEnabled(false);
-for (const rec of data) {
-  let b;
-  try {
-    b = new Board(rec.fen);
-  } catch {
-    continue;
-  }
-  rows.push({ fen: rec.fen, cp: rec.cp, cls: evaluateClassicalFresh(b), raw: 0 });
-}
-
 // --- Evaluate each spec ----------------------------------------------------
 const results = [];
+const board = new Board();
 for (const spec of specs) {
-  let residual = 0;
+  setNnueEnabled(false);
   if (spec.path !== "classical") {
     const mod = await import(new URL(spec.path, `file://${process.cwd()}/`).href);
     if (!installNnueModel({ meta: mod.NNUE_MODEL_META, b64: mod.NNUE_MODEL_B64 })) {
       throw new Error(`failed to install model ${spec.path}`);
     }
-    residual = mod.NNUE_MODEL_META?.residual ?? 0;
-    setNnueBlend(1);
+    if (!(spec.blend >= 0 && spec.blend <= 1)) throw new Error("Invalid blend");
+    setNnueBlend(spec.blend);
     setNnueEnabled(true);
-    for (const row of rows) {
-      row.raw = nnueEvaluate(new Board(row.fen)) ?? 0;
-    }
-    setNnueEnabled(false);
   }
-  const pred = (row) => {
-    if (spec.path === "classical") return row.cls;
-    if (residual > 0) return row.cls + residual * spec.blend * row.raw;
-    return row.cls + spec.blend * (row.raw - row.cls);
-  };
   const bands = [
     { sq: 0, sa: 0, n: 0 },
     { sq: 0, sa: 0, n: 0 },
@@ -121,8 +101,9 @@ for (const spec of specs) {
   ];
   const quiet = { sq: 0, sa: 0, n: 0 };
   let sq = 0, sa = 0, sum = 0, sign = 0, signN = 0;
-  for (const row of rows) {
-    const p = pred(row);
+  for (const row of data) {
+    board.loadFen(row.fen);
+    const p = evaluate(board);
     const e = p - row.cp;
     sq += e * e;
     sa += Math.abs(e);
@@ -142,7 +123,7 @@ for (const spec of specs) {
       quiet.n++;
     }
   }
-  const n = rows.length;
+  const n = data.length;
   const rm = (x, k) => (x[k].n ? Math.sqrt(x[k].sq / x[k].n) : 0);
   const ma = (x, k) => (x[k].n ? x[k].sa / x[k].n : 0);
   const result = {
@@ -179,9 +160,10 @@ if (outFile) {
       {
         val: valPath,
         trainFiles,
+        allowOverlap,
         rawPositions: all.length,
         droppedOverlap: overlap,
-        keptPositions: rows.length,
+        keptPositions: data.length,
         keptGames: games,
         results,
       },

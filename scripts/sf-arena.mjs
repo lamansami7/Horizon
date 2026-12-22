@@ -4,8 +4,8 @@
 // is never committed.
 //   SF_ELO=2500 TIME_MS=250 GAMES=16 SHARD=0 SHARDS=4 \
 //     OUT=.anchors/sf-results/elo2500-s0.json bun scripts/sf-arena.mjs
-// Knobs: HORIZON_MS (default TIME_MS), HORIZON_DEPTH (default 12), HORIZON_MULTIPV (default 1),
-// HORIZON_FRESH=1 (empty table every move; default is the shared persistent table).
+// Knobs: HORIZON_MS (default TIME_MS), HORIZON_DEPTH (default 64), HORIZON_MULTIPV (default 1),
+// HORIZON_FRESH=1 (empty table every move; otherwise clear at each new game).
 // The pre-rename HS_MS / HS_DEPTH / HS_MULTIPV / HS_FRESH spellings are still
 // accepted as fallbacks when the HORIZON_* knob is unset (deprecated).
 // MAX_PLIES (default 120), SF_PATH, SF_THREADS, SF_HASH, SF_ELO, SF_UNLIMITED,
@@ -15,6 +15,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { Chess } from "chess.js";
 import { searchPosition } from "../src/lib/horizon/search.ts";
+import { OPENINGS } from "./openings.mjs";
 
 const ENV = process.env;
 const num = (k, d) => (ENV[k] === undefined ? d : Number(ENV[k]));
@@ -23,23 +24,8 @@ const SF_PATH =
 const TIME_MS = num("TIME_MS", 500);
 // Legacy HS_* fallbacks (deprecated): used only when the HORIZON_* knob is unset.
 const HORIZON_MS = num("HORIZON_MS", num("HS_MS", TIME_MS));
-const HORIZON_DEPTH = num("HORIZON_DEPTH", num("HS_DEPTH", 12));
+const HORIZON_DEPTH = num("HORIZON_DEPTH", num("HS_DEPTH", 64));
 const HORIZON_MULTIPV = num("HORIZON_MULTIPV", num("HS_MULTIPV", 1));
-
-const OPENINGS = [
-  ["e2e4", "e7e5", "g1f3", "b8c6"],
-  ["e2e4", "c7c5", "g1f3", "d7d6"],
-  ["d2d4", "d7d5", "c2c4", "e7e6"],
-  ["d2d4", "g8f6", "c2c4", "g7g6"],
-  ["e2e4", "e7e6", "d2d4", "d7d5"],
-  ["e2e4", "c7c6", "d2d4", "d7d5"],
-  ["g1f3", "d7d5", "g2g3", "g8f6"],
-  ["c2c4", "e7e5", "b1c3", "g8f6"],
-  ["e2e4", "e7e5", "f1c4", "g8f6"],
-  ["d2d4", "g8f6", "b1c3", "d7d5"],
-  ["e2e4", "e7e5", "b1c3", "g8f6"],
-  ["d2d4", "e7e6", "g1f3", "g8f6"],
-];
 
 function lineSource(proc) {
   let buf = "";
@@ -132,25 +118,26 @@ async function playGame(gameIndex) {
     game.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || "q" });
     historyUci.push(uci);
   }
+  const position = {
+    initialFen: new Chess().fen(),
+    moves: [...opening],
+  };
+  let firstHorizonMove = true;
   const sf = await startStockfish();
   const sfStats = { depth: 0, nodes: 0, calls: 0 };
   try {
-    while (!game.isGameOver() && game.history().length < num("MAX_PLIES", 120)) {
+    while (!game.isGameOver() && position.moves.length < num("MAX_PLIES", 120)) {
       let uci;
       const turn = game.turn();
       if (turn === horizonColor) {
-        const hist = game.history({ verbose: true });
-        const position = {
-          initialFen: hist[0]?.before ?? game.fen(),
-          moves: hist.map((m) => m.lan),
-        };
         const result = searchPosition(game.fen(), {
           movetime: HORIZON_MS,
           depth: HORIZON_DEPTH,
           multipv: HORIZON_MULTIPV,
           position,
-          fresh: ENV.HORIZON_FRESH === "1" || ENV.HS_FRESH === "1",
+          fresh: ENV.HORIZON_FRESH === "1" || ENV.HS_FRESH === "1" || firstHorizonMove,
         });
+        firstHorizonMove = false;
         uci = result.bestMove;
         horizonDepthSum += result.depth ?? 0;
         horizonNodesSum += result.nodes ?? 0;
@@ -174,6 +161,7 @@ async function playGame(gameIndex) {
         return { void: `illegal ${turn} ${uci}: ${e.message}`, plies: historyUci.length, horizonColor };
       }
       historyUci.push(uci);
+      position.moves.push(uci);
     }
     let score, reason;
     if (game.isCheckmate()) {
@@ -213,8 +201,7 @@ async function main() {
   for (let g = start; g < end; g++) {
     const r = await playGame(g);
     if (r.void) {
-      console.log(`game ${g}: VOID ${r.void}`);
-      continue;
+      throw new Error(`game ${g}: VOID ${r.void}`);
     }
     n++; sum += r.score;
     if (r.score === 1) w++; else if (r.score === 0) l++; else d++;

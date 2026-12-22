@@ -49,7 +49,7 @@ rl.on("line", (line) => {
       depth: req.depth,
       multipv: 1,
       position: req.position ?? undefined,
-      fresh: false,
+      fresh: req.fresh === true,
       nnue: !classical,
     });
     const top = res.candidates[0];

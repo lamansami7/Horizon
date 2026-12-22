@@ -14,6 +14,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 import { Chess } from "chess.js";
+import { OPENINGS } from "./openings.mjs";
 
 const ENV = process.env;
 const num = (k, d) => (ENV[k] === undefined ? d : Number(ENV[k]));
@@ -22,62 +23,12 @@ const DEPTH = num("DEPTH", 64);
 const MAX_PLIES = num("MAX_PLIES", 160);
 const GAMES = num("GAMES", 48);
 const SHARD = num("SHARD", 0);
-const SHARDS = num("SHARDS", 2);
+const SHARDS = num("SHARDS", 1);
 const CAND = ENV.CAND ?? "nnue";
 const OPP = ENV.OPP ?? "classical";
 const CAND_BLEND = ENV.CAND_BLEND ?? "";
 const OPP_BLEND = ENV.OPP_BLEND ?? "";
 
-const OPENINGS = [
-  ["e2e4", "e7e5", "g1f3", "b8c6"],
-  ["e2e4", "c7c5", "g1f3", "d7d6"],
-  ["d2d4", "d7d5", "c2c4", "e7e6"],
-  ["d2d4", "g8f6", "c2c4", "g7g6"],
-  ["e2e4", "e7e6", "d2d4", "d7d5"],
-  ["e2e4", "c7c6", "d2d4", "d7d5"],
-  ["g1f3", "d7d5", "g2g3", "g8f6"],
-  ["c2c4", "e7e5", "b1c3", "g8f6"],
-  ["e2e4", "e7e5", "f1c4", "g8f6"],
-  ["d2d4", "g8f6", "b1c3", "d7d5"],
-  ["e2e4", "e7e5", "b1c3", "g8f6"],
-  ["d2d4", "e7e6", "g1f3", "g8f6"],
-  ["e2e4", "c7c5", "b1c3", "b8c6"],
-  ["e2e4", "e7e5", "g1f3", "g8f6"],
-  ["d2d4", "d7d5", "c2c4", "c7c6"],
-  ["d2d4", "g8f6", "c2c4", "e7e6"],
-  ["c2c4", "c7c5", "g1f3", "b8c6"],
-  ["c2c4", "g8f6", "b1c3", "e7e6"],
-  ["g1f3", "g8f6", "g2g3", "g7g6"],
-  ["g1f3", "c7c5", "c2c4", "b8c6"],
-  ["e2e4", "d7d5", "e4d5", "d8d5"],
-  ["d2d4", "d7d5", "g1f3", "g8f6"],
-  ["e2e4", "g7g6", "d2d4", "f8g7"],
-  ["d2d4", "f7f5", "g2g3", "g8f6"],
-  ["e2e4", "e7e5", "f1c4", "f8c5"],
-  ["e2e4", "e7e5", "b1c3", "b8c6"],
-  ["e2e4", "e7e5", "f1b5", "a7a6"],
-  ["e2e4", "e7e5", "d2d4", "e5d4"],
-  ["e2e4", "c7c5", "g1f3", "b8c6"],
-  ["e2e4", "c7c5", "b1c3", "e7e6"],
-  ["e2e4", "c7c5", "d2d4", "c5d4"],
-  ["e2e4", "c7c5", "g1f3", "e7e6"],
-  ["e2e4", "e7e6", "d2d4", "a7a6"],
-  ["e2e4", "e7e6", "g1f3", "d7d5"],
-  ["e2e4", "c7c6", "g1f3", "d7d5"],
-  ["e2e4", "c7c6", "d2d4", "g8f6"],
-  ["d2d4", "d7d5", "c2c4", "d5c4"],
-  ["d2d4", "d7d5", "c2c4", "g8f6"],
-  ["d2d4", "d7d5", "g1f3", "c7c5"],
-  ["d2d4", "d7d5", "c2c4", "c7c5"],
-  ["d2d4", "g8f6", "g1f3", "d7d5"],
-  ["d2d4", "g8f6", "c2c4", "b8c6"],
-  ["d2d4", "g8f6", "c2c4", "d7d6"],
-  ["c2c4", "e7e5", "g1f3", "b8c6"],
-  ["c2c4", "g8f6", "g1f3", "b7b6"],
-  ["g1f3", "g8f6", "c2c4", "b7b6"],
-  ["g1f3", "d7d5", "d2d4", "g8f6"],
-  ["b2b3", "e7e5", "c1b2", "b8c6"],
-];
 const toMove = (uci) => ({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || "q" });
 
 function startServer(spec, blend) {
@@ -94,6 +45,15 @@ function startServer(spec, blend) {
   const child = spawn(process.execPath, args, { stdio: ["pipe", "pipe", "inherit"] });
   const rl = createInterface({ input: child.stdout });
   const pending = new Map();
+  let failure;
+  function fail(error) {
+    failure = error;
+    for (const request of pending.values()) request.reject(error);
+    pending.clear();
+  }
+  child.on("error", fail);
+  child.stdin.on("error", fail);
+  child.on("exit", code => fail(new Error(`Engine ${spec} exited (${code})`)));
   rl.on("line", (line) => {
     if (!line.trim()) return;
     let msg;
@@ -105,7 +65,7 @@ function startServer(spec, blend) {
     const p = pending.get(msg.id);
     if (p) {
       pending.delete(msg.id);
-      p(msg);
+      p.resolve(msg);
     }
   });
   let nextId = 1;
@@ -113,8 +73,9 @@ function startServer(spec, blend) {
     child,
     ask(req) {
       const id = nextId++;
-      return new Promise((resolve) => {
-        pending.set(id, resolve);
+      if (failure) return Promise.reject(failure);
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
         child.stdin.write(JSON.stringify({ ...req, id }) + "\n");
       });
     },
@@ -134,23 +95,19 @@ async function playGame(g) {
   const game = new Chess();
   for (const uci of opening) game.move(toMove(uci));
   const stats = { cand: { depth: 0, nodes: 0, moves: 0, ms: 0 }, opp: { depth: 0, nodes: 0, moves: 0, ms: 0 } };
-  while (!game.isGameOver() && game.history().length < MAX_PLIES) {
+  const position = { initialFen: new Chess().fen(), moves: [...opening] };
+  while (!game.isGameOver() && position.moves.length < MAX_PLIES) {
     const isCand = game.turn() === candColor;
-    const hist = game.history({ verbose: true });
-    const position = { initialFen: hist[0]?.before ?? game.fen(), moves: hist.map((m) => m.lan) };
     const srv = isCand ? candSrv : oppSrv;
-    const r = await srv.ask({ fen: game.fen(), movetime: TIME_MS, depth: DEPTH, position });
-    if (r.error || !r.bestMove) return { void: `no move (${r.error ?? "none"})`, plies: hist.length, candColor };
     const s = isCand ? stats.cand : stats.opp;
+    const r = await srv.ask({ fen: game.fen(), movetime: TIME_MS, depth: DEPTH, position, fresh: s.moves === 0 });
+    if (r.error || !r.bestMove) throw new Error(`no move (${r.error ?? "none"})`);
     s.depth += r.depth;
     s.nodes += r.nodes;
     s.moves++;
     s.ms += r.elapsedMs;
-    try {
-      game.move(toMove(r.bestMove));
-    } catch (e) {
-      return { void: `illegal ${r.bestMove}: ${e.message}`, plies: hist.length, candColor };
-    }
+    game.move(toMove(r.bestMove));
+    position.moves.push(r.bestMove);
   }
   let score;
   let reason;
@@ -169,6 +126,7 @@ async function playGame(g) {
     reason,
     plies: game.history().length,
     candColor,
+    stats,
     pgn: game.pgn({ maxWidth: 0 }),
     candAvgDepth: +(stats.cand.depth / Math.max(1, stats.cand.moves)).toFixed(2),
     oppAvgDepth: +(stats.opp.depth / Math.max(1, stats.opp.moves)).toFixed(2),
@@ -192,10 +150,6 @@ async function main() {
   const rows = [];
   for (let g = start; g < end; g++) {
     const r = await playGame(g);
-    if (r.void) {
-      console.log(`game ${g}: VOID ${r.void}`);
-      continue;
-    }
     n++;
     sum += r.score;
     if (r.score === 1) w++;

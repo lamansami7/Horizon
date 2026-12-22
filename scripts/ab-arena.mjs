@@ -8,6 +8,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { Chess } from "chess.js";
+import { OPENINGS } from "./openings.mjs";
 import { searchPosition as searchNew } from "../src/lib/horizon/search.ts";
 import { searchPosition as searchOld } from "../.anchors/horizon-baseline/search.ts";
 
@@ -16,21 +17,6 @@ const num = (k, d) => (ENV[k] === undefined ? d : Number(ENV[k]));
 const TIME_MS = num("TIME_MS", 100);
 const DEPTH = num("DEPTH", 64);
 const MAX_PLIES = num("MAX_PLIES", 160);
-
-const OPENINGS = [
-  ["e2e4", "e7e5", "g1f3", "b8c6"],
-  ["e2e4", "c7c5", "g1f3", "d7d6"],
-  ["d2d4", "d7d5", "c2c4", "e7e6"],
-  ["d2d4", "g8f6", "c2c4", "g7g6"],
-  ["e2e4", "e7e6", "d2d4", "d7d5"],
-  ["e2e4", "c7c6", "d2d4", "d7d5"],
-  ["g1f3", "d7d5", "g2g3", "g8f6"],
-  ["c2c4", "e7e5", "b1c3", "g8f6"],
-  ["e2e4", "e7e5", "f1c4", "g8f6"],
-  ["d2d4", "g8f6", "b1c3", "d7d5"],
-  ["e2e4", "e7e5", "b1c3", "g8f6"],
-  ["d2d4", "e7e6", "g1f3", "g8f6"],
-];
 
 const toMove = (uci) => ({
   from: uci.slice(0, 2),
@@ -44,31 +30,29 @@ function playGame(g) {
   const game = new Chess();
   for (const uci of opening) game.move(toMove(uci));
   const stats = {
-    new: { depth: 0, nodes: 0, moves: 0 },
-    old: { depth: 0, nodes: 0, moves: 0 },
+    new: { depth: 0, nodes: 0, moves: 0, ms: 0 },
+    old: { depth: 0, nodes: 0, moves: 0, ms: 0 },
   };
   try {
-    while (!game.isGameOver() && game.history().length < MAX_PLIES) {
+    const position = { initialFen: new Chess().fen(), moves: [...opening] };
+    while (!game.isGameOver() && position.moves.length < MAX_PLIES) {
       const turn = game.turn();
-      const hist = game.history({ verbose: true });
-      const position = {
-        initialFen: hist[0]?.before ?? game.fen(),
-        moves: hist.map((m) => m.lan),
-      };
       const isNew = turn === newColor;
+      const s = isNew ? stats.new : stats.old;
       const r = (isNew ? searchNew : searchOld)(game.fen(), {
         movetime: TIME_MS,
         depth: DEPTH,
         multipv: 1,
         position,
-        fresh: false,
+        fresh: s.moves === 0,
       });
-      const s = isNew ? stats.new : stats.old;
+      s.ms += r.elapsedMs;
       s.depth += r.depth;
       s.nodes += r.nodes;
       s.moves++;
-      if (!r.bestMove) return { void: "no move", plies: hist.length, newColor };
+      if (!r.bestMove) return { void: "no move", plies: position.moves.length, newColor };
       game.move(toMove(r.bestMove));
+      position.moves.push(r.bestMove);
     }
   } catch (e) {
     return { void: `error ${e.message}`, plies: game.history().length, newColor };
@@ -90,6 +74,7 @@ function playGame(g) {
     reason,
     plies: game.history().length,
     newColor,
+    stats,
     pgn: game.pgn({ maxWidth: 0 }),
     newAvgDepth: +(stats.new.depth / Math.max(1, stats.new.moves)).toFixed(2),
     oldAvgDepth: +(stats.old.depth / Math.max(1, stats.old.moves)).toFixed(2),
@@ -111,8 +96,7 @@ async function main() {
   for (let g = start; g < end; g++) {
     const r = playGame(g);
     if (r.void) {
-      console.log(`game ${g}: VOID ${r.void}`);
-      continue;
+      throw new Error(`game ${g}: VOID ${r.void}`);
     }
     n++;
     sum += r.score;

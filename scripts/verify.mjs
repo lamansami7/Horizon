@@ -61,8 +61,11 @@ function report(name, ok, detail) {
     const startFen = board.fen();
     const startHash = [board.hashLo, board.hashHi];
     for (let ply = 0; ply < MAX_PLIES; ply++) {
-      const ref = new Set(chess.moves({ verbose: true }).map(uciOf));
-      const ours = new Set(board.legalMoves().map(moveToUci));
+      const moves = chess.moves({ verbose: true });
+      const legal = board.legalMoves();
+      const ref = new Set(moves.map(uciOf));
+      const ours = new Set(legal.map(moveToUci));
+      if (!board.inCheck() && board.isStalemateUnchecked() !== (ref.size === 0)) moveMismatch++;
       if (ref.size !== ours.size || [...ref].some((m) => !ours.has(m))) {
         moveMismatch++;
         if (moveMismatch <= 5) {
@@ -84,10 +87,9 @@ function report(name, ok, detail) {
         if (symErrors <= 5) console.log("  symmetry mismatch at", chess.fen(), e1, e2);
       }
       if (chess.isGameOver()) break;
-      const moves = chess.moves({ verbose: true });
       const pick = moves[Math.floor(rnd() * moves.length)];
       const uci = uciOf(pick);
-      const ourMove = board.legalMoves().find((m) => moveToUci(m) === uci);
+      const ourMove = legal.find((m) => moveToUci(m) === uci);
       if (!ourMove) { moveMismatch++; break; }
       // Snapshot before the move, then make, unmake and make again.
       const beforeFen = board.fen();

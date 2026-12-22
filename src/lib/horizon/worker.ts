@@ -4,6 +4,7 @@
 
 import type { AnalyzeOptions, EngineResult } from "../engine";
 import { searchPosition } from "./search";
+import { getNnueModel, setNnueBlend, setNnueEnabled } from "./nnue";
 
 type Request =
   | { id: number; type: "ping" }
@@ -25,6 +26,11 @@ scope.onmessage = (event: MessageEvent<Request>) => {
     return;
   }
   try {
+    // Requests are independent even though the worker and TT persist.
+    setNnueEnabled(request.options.nnue === true);
+    if (request.options.nnue && request.options.nnueBlend === undefined) {
+      setNnueBlend(getNnueModel()?.blend ?? 1);
+    }
     const result = searchPosition(request.fen, request.options, (partial) => {
       scope.postMessage({ id: request.id, type: "info", result: partial } satisfies Reply);
     });

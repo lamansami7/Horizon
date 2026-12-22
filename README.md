@@ -10,6 +10,30 @@ This repo is for maximum playing strength only. The engine must play like a ches
 
 Horizon does not beat full-strength Stockfish yet. Work is in progress.
 
+### December 22, 2026 pass
+
+The latest changes sit on top of `c3d006a`. They fix chess and TT
+correctness, add an exact generated KPK draw table, fuse NNUE accumulator
+updates, tighten training-data isolation, and add regression tests. No runtime
+dependency was added. Classical evaluation remains the default; the bundled
+NNUE model is unchanged.
+
+| Change / check | Measured result |
+| --- | --- |
+| Chess correctness | en passant legality/hash, strict FEN validation, repetition/root draw, fifty-move/null history, stalemate in quiescence, underpromotions |
+| TT | full 64-bit key check, halfmove-clock guard, evaluator/blend invalidation, `hashMb` 13/26/52, generation aging |
+| NNUE accumulator | fixed-depth-6 paired median **260.5 -> 235.4 ms (1.11x)** with identical nodes, calls and PVs (earlier noisy run 363.4 -> 250.4 ms); 507/507 reference checks |
+| Tactics (`bun run tactics`, depth 5) | baseline **13/14**, final **14/14**; 8,303 nodes vs 88,726 baseline |
+| Unit/integration tests | **78/78** (2 files; 52 original + 26 new) |
+| Perft / verify | deep perft 30 cases + 6,723 restore checks pass; 300 random games / 20,772 positions and 80 NNUE games / 4,738 positions, 0 errors |
+| Playing strength | no gain shown: 100-game A/B was 47.0% vs `c3d006a` at 100 ms (pre-final pass) and 47.0% at fixed depth 3; final small checks were 12/2/2 games and are not informative |
+| NNUE pilots | two pilot models trained on Horizon depth-3 labels (5,181 dev / 1,636 holdout) had worse RMSE and were rejected; bundled model unchanged |
+
+Full details and all sample sizes are in [REPORT.md](REPORT.md). The older
+tables below are retained as history.
+
+### December 21, 2026 (previous round)
+
 Measured with the final build of this round (on top of commit `c97ac31`), 48 or 96 games per match, both colours, 2 shards. The Stockfish matches use Stockfish 19 at 250 ms per move with Horizon's default depth cap of 12 (`HORIZON_DEPTH=12`). The A/B and NNUE matches use 100 ms per move with no depth cap:
 
 | Match | Score | W-D-L | Notes |
@@ -108,13 +132,13 @@ Pure static NNUE is better overall and at large advantages but slightly worse th
 Training pipeline (Bun scripts; data, checkpoints and match logs live in ignored `.anchors/`, never committed):
 
 - `scripts/nnue-core.mjs` — shared features (1/6/16/64 king buckets), `kingBucket`, `mirrorFen`, float/integer reference inference, quantization, checksum, encode and model renderer.
-- `scripts/nnue-train.mjs` — cleaning, exact-FEN dedupe, game-level split, Adam + cosine LR, MSE or Huber loss, mirror augmentation, balanced-position sample weights, early stopping with patience, selectable validation metric, band metrics, checkpoints, metrics, `dataset.json`; evaluates the full validation split by default (`--val-cap N` caps it; old runs used 20,000 samples).
+- `scripts/nnue-train.mjs` — cleaning, network-equivalent feature dedupe (mirror policy aware), required unique game ids and teacher labels, game-level split, Adam + cosine LR, MSE or Huber loss, mirror augmentation, balanced-position sample weights, early stopping with patience, selectable validation metric, band metrics, checkpoints, teacher/blend metadata, `dataset.json`; evaluates the full validation split by default (`--val-cap N` caps it; old runs used 20,000 samples).
 - `scripts/nnue-export.mjs` — quantizes a checkpoint and writes a model module; metadata includes teacher, samples, val RMSE, quantization, optional residual scale and recommended `blend`.
 - `scripts/nnue-validate.mjs` — validation, reference agreement, accumulators, cache, fallback, synthetic v1/v2/v3 models, float-vs-int check, speed.
-- `scripts/nnue-eval.mjs` — holdout accuracy evaluation; drops FENs found in the given training files, reports dropped/kept counts, RMSE/MAE/bias/sign/bands/quiet band for classical, models, blends and residual scales.
+- `scripts/nnue-eval.mjs` — holdout accuracy evaluation; requires development files via `--train`, rejects reused game ids, drops network-equivalent positions, reports dropped/kept counts and evaluates classical/models/blends/residual scales with RMSE/MAE/bias/sign/bands/quiet band.
 - `scripts/nnue-speed.mjs` — paired fixed-depth speed benchmark (classical and model specs) with make/unmake microbench.
 - `scripts/nnue-sf-label.mjs`, `scripts/nnue-sf-data.mjs` — development helpers for Stockfish-labelled datasets (numeric labels only; Stockfish binary stays in `.anchors/`).
-- `scripts/nnue-engine-server.mjs`, `scripts/nnue-match.mjs` — two-process match harness (`CAND`/`OPP` = `classical`, `nnue`, `nnue:<model.ts>`; `TIME_MS` or `DEPTH`; `CAND_BLEND`/`OPP_BLEND`; `GAMES`, `SHARD`, `SHARDS`, `MAX_PLIES`, `OUT`; 48 openings = 96 distinct opening-colour pairs).
+- `scripts/nnue-engine-server.mjs`, `scripts/nnue-match.mjs` — two-process match harness (`CAND`/`OPP` = `classical`, `nnue`, `nnue:<model.ts>`; `TIME_MS` or `DEPTH`; `CAND_BLEND`/`OPP_BLEND`; `GAMES`, `SHARD`, `SHARDS`, `MAX_PLIES`, `OUT`; 50 distinct openings = 100 opening-colour pairs).
 
 ## Previous rounds (kept for history)
 
@@ -134,28 +158,36 @@ Endgame knowledge is part of the classical evaluation: endgame piece-square tabl
 
 ## Features
 
-- Bitboard board (64 squares, two 32-bit halves per bitboard), precomputed attack and ray tables, independent 64-bit Zobrist hashing (an ep square is hashed only when capture is possible; counter + non-linear mixer per key half), legal move generation, castling, en passant, promotion, repetition and draw detection (fifty-move rule, dead positions), make/unmake with full state restore.
+- Bitboard board (64 squares, two 32-bit halves per bitboard), precomputed attack and ray tables, independent 64-bit Zobrist hashing (an ep square is hashed only when a legal en-passant capture exists; counter + non-linear mixer per key half), strict FEN validation, legal move generation, castling, en passant, underpromotion, repetition and draw detection (fifty-move rule, dead positions), make/unmake with full state restore.
 - Tapered classical evaluation: material, piece-square tables, passed/doubled/isolated/connected pawns, pawn threats, knight outposts, bishop pair, mobility, rook files and seventh rank, king shield, king-attack units, passed-pawn king proximity, tempo. Exact direct-mapped evaluation cache (2^18 entries); cached insufficient-material test.
-- Search: iterative deepening alpha-beta, aspiration windows, principal variation search, MultiPV, a transposition table shared across moves (2^21 entries, about 27 MB), null-move pruning, reverse futility pruning, razoring, futility and late-move pruning, static exchange evaluation, late-move reductions, killer/history/countermove ordering, quiescence search with transposition table, check extension.
+- Search: iterative deepening alpha-beta, aspiration windows, principal variation search, MultiPV, a transposition table shared across moves (default 26 MiB, 13 bytes/slot, selectable with `hashMb` 13/26/52; full 64-bit key and halfmove-clock guard), null-move pruning, reverse futility pruning, razoring, futility and late-move pruning, static exchange evaluation, late-move reductions, killer/history/countermove ordering, quiescence search with stalemate guard and transposition table, check extension.
 - Time management: fixed time per move or clock time with increment and optional moves-to-go; always returns a completed legal best move.
-- Optional NNUE evaluation (off by default): versions 1, 2 (6 king buckets) and 3 (16 or 64 king buckets), incremental accumulators with hidden-size stride, exact 2^18 NNUE cache, quantized integer inference, residual models, model metadata with default blend, validated model loading.
+- Optional NNUE evaluation (off by default): versions 1, 2 (6 king buckets) and 3 (16 or 64 king buckets), fused incremental accumulator frames, lazy exact 2^18 NNUE cache, quantized integer inference, residual models, model metadata with default blend, validated model loading.
 - Runs in a browser Web Worker (`src/lib/horizon/worker.ts`; wrapper and types in `src/lib/engine.ts`).
 
 ## Files
 
 - `src/lib/horizon/board.ts` — bitboard board, move generation, hash, repetition and draw rules, insufficient-material cache, NNUE accumulator hooks.
 - `src/lib/horizon/tables.ts` — material and piece-square tables.
-- `src/lib/horizon/eval.ts` — classical position scoring, exact evaluation cache, NNUE/classical switch.
+- `src/lib/horizon/eval.ts` — classical position scoring, exact evaluation cache, exact KPK draw probe, NNUE/classical switch.
+- `src/lib/horizon/kpk_data.ts` — generated 24 KiB exact KPK draw bitset (built and checked by `scripts/kpk.mjs`).
 - `src/lib/horizon/nnue.ts` — NNUE features (1/6/16/64 king buckets), model validation, accumulators, exact cache, integer inference, residual and blend support.
 - `src/lib/horizon/nnue_weights.ts` — bundled quantized model `horizon-nnue-v4-static-b6-h32` (generated by the training pipeline).
 - `src/lib/horizon/search.ts` — transposition table, static exchange evaluation and search.
 - `src/lib/horizon/time.ts` — move-time allocation from a fixed limit or clock + increment.
 - `src/lib/horizon/worker.ts` — browser Web Worker entry point.
-- `src/lib/horizon/horizon.test.ts` — engine tests (52, including the Web Worker message protocol, stale-accumulator refresh, rules edge cases, evaluation symmetry, Zobrist keys, eval cache, insufficient-material cache, NNUE/classical cache isolation, king-bucket accumulators, 16-bucket version 3, NNUE cache, residual models, metadata blend and time allocation).
+- `src/lib/horizon/horizon.test.ts` — original engine tests (52, including the Web Worker message protocol, stale-accumulator refresh, rules edge cases, evaluation symmetry, Zobrist keys, eval cache, insufficient-material cache, NNUE/classical cache isolation, king-bucket accumulators, 16-bucket version 3, NNUE cache, residual models, metadata blend and time allocation).
+- `src/lib/horizon/regression.test.ts` — 26 regression tests for FEN/EP/repetition, TT key/clock guards, stalemate/underpromotion, KPK, timeout restore, NNUE cache isolation and worker cancellation.
 - `src/lib/engine.ts` — worker wrapper and result/option types.
 - `scripts/benchmark-engine.mjs` — quick tactical suite (mates, promotion, hanging piece, opening search) and speed check.
 - `scripts/verify.mjs` — random playouts vs chess.js (legal moves, hash, eval symmetry, make/unmake) and NNUE accumulator check.
 - `scripts/perft.mjs` — deep perft on standard positions with make/unmake restore checks.
+- `scripts/kpk.mjs` — builds and verifies the exact KPK draw bitset.
+- `scripts/tactics.mjs` — 14-position fixed-depth tactical suite with legal PV verification.
+- `scripts/compare-engine.mjs` — paired fixed-depth speed/output comparison of two engine copies.
+- `scripts/match-summary.mjs` — shard-combining summary with pair-aware intervals.
+- `scripts/openings.mjs` — 50 distinct opening positions shared by the match harnesses.
+- `scripts/nnue-check-run.mjs` — verifies a trained run's splits, labels and exported models.
 - `scripts/nnue-core.mjs`, `scripts/nnue-data.mjs`, `scripts/nnue-train.mjs`, `scripts/nnue-export.mjs`, `scripts/nnue-validate.mjs` — NNUE training pipeline (1/6/16/64 buckets, mirror, Huber, balanced weights, early stopping).
 - `scripts/nnue-eval.mjs`, `scripts/nnue-speed.mjs` — reproducible disjoint-holdout accuracy evaluation and paired speed benchmark.
 - `scripts/nnue-sf-label.mjs`, `scripts/nnue-sf-data.mjs`, `scripts/nnue-engine-server.mjs`, `scripts/nnue-match.mjs` — development helpers for Stockfish labels, Stockfish self-play data and two-process NNUE matches.
@@ -171,9 +203,11 @@ Needs [Bun](https://bun.sh) for the scripts.
 
 ```sh
 bun install
-bun run test          # engine tests (52)
+bun run test          # engine tests (78)
 bun run typecheck     # TypeScript check
 bun run benchmark     # tactic and speed check
+bun run tactics       # 14-position tactical suite
+bun run kpk           # verify the generated KPK table
 bun run verify        # random-play verification vs chess.js + NNUE accumulators
 bun run perft         # deep perft (PERFT_DEEP=1 for depth 5 on startpos and position 3)
 bun scripts/nnue-validate.mjs --val .anchors/nnue2/data/holdout-static.jsonl \
@@ -220,7 +254,7 @@ SF_ELO=2900 TIME_MS=250 GAMES=48 SHARD=0 SHARDS=2 \
   OUT=.anchors/sf-results/elo2900-s0.json bun scripts/sf-arena.mjs
 ```
 
-Knobs: `TIME_MS` (time per move, default 500), `HORIZON_MS` (default `TIME_MS`), `HORIZON_DEPTH` (default 12), `HORIZON_MULTIPV` (default 1), `HORIZON_FRESH=1` (empty table every move; default is the shared persistent table), `MAX_PLIES` (default 120), `SF_ELO`, `SF_UNLIMITED`, `SF_PATH`, `SF_THREADS`, `SF_HASH`, `GAMES`, `SHARD`, `SHARDS`, `OUT`.
+Knobs: `TIME_MS` (time per move, default 500), `HORIZON_MS` (default `TIME_MS`), `HORIZON_DEPTH` (default 64), `HORIZON_MULTIPV` (default 1), `HORIZON_FRESH=1` (empty table every move; otherwise clear at each new game), `MAX_PLIES` (default 120), `SF_ELO`, `SF_UNLIMITED`, `SF_PATH`, `SF_THREADS`, `SF_HASH`, `GAMES`, `SHARD`, `SHARDS`, `OUT`. The runner uses the shared 50-opening list.
 
 A/B match against a saved baseline copy:
 
@@ -256,10 +290,10 @@ Use `--buckets 1`, `6`, `16` or `64` (model versions 1, 2 and 3). `scripts/nnue-
 - Horizon is still several plies shallower than full-strength Stockfish and its evaluation is much less accurate. It does not beat Stockfish.
 - 48-game matches have about ±7% noise near 50%; most small changes cannot be proven with 48 games. Use 96+ games for small terms.
 - No opening book, no endgame tablebases, no search threads (one browser worker, one search thread).
-- NNUE is optional and off by default. The bundled model (`horizon-nnue-v4-static-b6-h32`, default blend 0.5 with classical) beats the old bundled NNUE (71.9% at 100 ms) and wins at equal depth against classical (57.3%), but at 100 ms it loses to classical (42.7%) because it is slower (about 0.54x NPS for the blend). Pure NNUE plays worse than the blend.
-- The transposition table does not store the halfmove clock (standard approximation), and the fifty-move rule is treated as a draw at halfmove 100 except when the last move is checkmate.
+- NNUE is optional and off by default. The bundled model (`horizon-nnue-v4-static-b6-h32`, default blend 0.5 with classical) beats the old bundled NNUE (71.9% at 100 ms) and wins at equal depth against classical (57.3%), but the previous round lost to classical at 100 ms (42.7%) because it was slower. The December 22 pass made accumulator updates 1.11x-1.45x faster in isolated tests; no new strength proof exists yet.
+- The transposition table stores a clamped halfmove clock and uses a cached score only when the clock matches, while the deeper fifty-move rule remains an approximation. The fifty-move rule is treated as a draw at halfmove 100 except when the last move is checkmate.
 - The deadline check runs every 512 nodes, so a search can overshoot its deadline by a very small amount. The engine still returns its last completed legal move.
-- The classical cache (3 MiB) and NNUE cache (3 MiB) are static module memory, allocated even when only one evaluation is used.
+- The classical cache (3 MiB) is fixed module memory. The NNUE cache is allocated lazily on first NNUE evaluation (3 MiB). The transposition table defaults to 26 MiB and accepts `hashMb: 13` or `52` for low-memory or larger runs.
 
 ## Name and identifiers
 

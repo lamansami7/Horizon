@@ -18,9 +18,7 @@ import {
   nnueActive,
   nnueGeneration,
   nnueKingBucketChanged,
-  nnueRestoreAcc,
-  nnueSaveAcc,
-  nnueSlotSize,
+  nnueMoveAcc,
 } from "./nnue";
 
 export const WHITE = 0;
@@ -95,6 +93,10 @@ export const PAWN_ATT_HI = new Int32Array(128);
 // Directions: 0 N, 1 E, 2 NE, 3 NW (positive), 4 S, 5 W, 6 SE, 7 SW (negative).
 export const RAY_LO = new Int32Array(512);
 export const RAY_HI = new Int32Array(512);
+const DIAGONAL_LO = new Int32Array(64);
+const DIAGONAL_HI = new Int32Array(64);
+const STRAIGHT_LO = new Int32Array(64);
+const STRAIGHT_HI = new Int32Array(64);
 
 const DIR_DF = [0, 1, 1, -1, 0, -1, 1, -1] as const;
 const DIR_DR = [1, 0, 1, 1, -1, 0, -1, -1] as const;
@@ -123,18 +125,12 @@ for (let sq = 0; sq < 64; sq++) {
     let cr = r + DIR_DR[d]!;
     while (cf >= 0 && cf < 8 && cr >= 0 && cr < 8) {
       setBit(RAY_LO, RAY_HI, (d << 6) | sq, cr * 8 + cf);
+      if (d & 2) setBit(DIAGONAL_LO, DIAGONAL_HI, sq, cr * 8 + cf);
+      else setBit(STRAIGHT_LO, STRAIGHT_HI, sq, cr * 8 + cf);
       cf += DIR_DF[d]!;
       cr += DIR_DR[d]!;
     }
   }
-}
-
-/** True when a pawn of `capturers` attacks `ep`, so the ep square changes the legal moves. */
-function epCapturePossible(ep: number, capturers: number, bbLo: Int32Array, bbHi: Int32Array): boolean {
-  if (ep < 0) return false;
-  const pawn = pieceOf(capturers, PAWN);
-  const idx = ((capturers ^ 1) << 6) | ep;
-  return ((PAWN_ATT_LO[idx]! & bbLo[pawn]!) | (PAWN_ATT_HI[idx]! & bbHi[pawn]!)) !== 0;
 }
 
 // Castling rights cleared when a piece moves from or is captured on a square.
@@ -224,10 +220,11 @@ export class Board {
   private insufficient = -1;
 
   /** NNUE accumulators: [0] = white perspective, [1] = black perspective. */
-  readonly acc = new Int16Array(2 * NNUE_MAX_H);
+  private currentAcc: Int16Array = new Int16Array(2 * NNUE_MAX_H);
+  get acc(): Int16Array { return this.currentAcc; }
   /** Generation of the active NNUE model the accumulators were built for (-1 = stale). */
   accGen = -1;
-  private undoAcc: Int16Array | null = null;
+  private readonly undoAcc: Int16Array[] = [];
   private undoAccGen: Int32Array | null = null;
 
   /** Number of moves/positions loaded and played so far. */
@@ -238,7 +235,7 @@ export class Board {
   private readonly undoCaptured = new Int8Array(MAX_HISTORY);
   private readonly undoCastling = new Int8Array(MAX_HISTORY);
   private readonly undoEp = new Int16Array(MAX_HISTORY);
-  private readonly undoHalfmove = new Int16Array(MAX_HISTORY);
+  private readonly undoHalfmove = new Int32Array(MAX_HISTORY);
   private readonly undoFullmove = new Int32Array(MAX_HISTORY);
   private readonly undoHashLo = new Int32Array(MAX_HISTORY);
   private readonly undoHashHi = new Int32Array(MAX_HISTORY);
@@ -251,7 +248,7 @@ export class Board {
   private readonly nullHashLo = new Int32Array(MAX_PLY);
   private readonly nullHashHi = new Int32Array(MAX_PLY);
   private readonly nullEp = new Int16Array(MAX_PLY);
-  private readonly nullHalfmove = new Int16Array(MAX_PLY);
+  private readonly nullPly = new Int32Array(MAX_PLY);
   private readonly nullSide = new Uint8Array(MAX_PLY);
 
   constructor(fen: string = START_FEN) {
@@ -259,6 +256,29 @@ export class Board {
   }
 
   loadFen(fen: string): void {
+    // Validate before mutating a live board. Accept four-field positions as
+    // well as FEN with counters; this is not a retrograde legality proof.
+    const parts = fen.trim().split(/\s+/);
+    const placement = parts[0]!;
+    const ranks = placement.split("/");
+    const rights = parts[2] ?? "";
+    const target = parts[3] ?? "";
+    const half = parts[4] ?? "0";
+    const full = parts[5] ?? "1";
+    if (parts.length < 4 || parts.length > 6 || ranks.length !== 8 ||
+        !/^[wb]$/.test(parts[1]!) || !/^(?:-|[KQkq]+)$/.test(rights) ||
+        new Set(rights).size !== rights.length ||
+        !(parts[1] === "w" ? /^(?:-|[a-h]6)$/ : /^(?:-|[a-h]3)$/).test(target) ||
+        !/^\d+$/.test(half) || !/^\d+$/.test(full) || Number(full) < 1 ||
+        Number(half) > 0x7fffffff - MAX_HISTORY || Number(full) > 0x7fffffff - MAX_HISTORY ||
+        placement.match(/K/g)?.length !== 1 || placement.match(/k/g)?.length !== 1 ||
+        /[pP]/.test(ranks[0]! + ranks[7]!)) throw new Error("Invalid FEN");
+    for (const row of ranks) {
+      if (/[^1-8pnbrqkPNBRQK]|\d\d/.test(row)) throw new Error("Invalid FEN");
+      let width = 0;
+      for (const ch of row) width += Number(ch) || 1;
+      if (width !== 8) throw new Error("Invalid FEN");
+    }
     this.board.fill(EMPTY);
     this.bbLo.fill(0);
     this.bbHi.fill(0);
@@ -270,9 +290,6 @@ export class Board {
     this.egPsq = 0;
     this.phase = 0;
     this.acc.fill(0);
-    const parts = fen.trim().split(/\s+/);
-    const ranks = (parts[0] ?? "").split("/");
-    if (ranks.length !== 8) throw new Error("Invalid FEN");
     for (let i = 0; i < 8; i++) {
       const rank = 7 - i;
       let file = 0;
@@ -283,7 +300,6 @@ export class Board {
         }
         const lower = ch.toLowerCase();
         const type = "pnbrqk".indexOf(lower) + 1;
-        if (type < 1 || file > 7) throw new Error("Invalid FEN");
         const color = ch === lower ? BLACK : WHITE;
         const sq = rank * 8 + file;
         const piece = pieceOf(color, type);
@@ -292,21 +308,20 @@ export class Board {
         if (type === KING) this.kings[color] = sq;
         file++;
       }
-      if (file !== 8) throw new Error("Invalid FEN");
     }
     this.side = parts[1] === "b" ? BLACK : WHITE;
     this.castling = 0;
-    const rights = parts[2] ?? "-";
     if (rights.includes("K")) this.castling |= 1;
     if (rights.includes("Q")) this.castling |= 2;
     if (rights.includes("k")) this.castling |= 4;
     if (rights.includes("q")) this.castling |= 8;
-    this.ep = parts[3] && parts[3] !== "-" ? parseSquare(parts[3]) : -1;
-    this.halfmove = Number(parts[4] ?? 0) || 0;
-    this.fullmove = Number(parts[5] ?? 1) || 1;
+    this.ep = parseSquare(target);
+    this.halfmove = Number(half);
+    this.fullmove = Number(full);
     this.insufficient = -1;
     this.computeHash();
     this.histPly = 0;
+    this.undoAccGen?.fill(0);
     this.repLo[0] = this.hashLo;
     this.repHi[0] = this.hashHi;
     this.nullDepth = 0;
@@ -335,7 +350,6 @@ export class Board {
     this.mgPsq += MG_TABLE[piece]![sq]!;
     this.egPsq += EG_TABLE[piece]![sq]!;
     this.phase += PHASE_W[piece & 7]!;
-    if (nnueActive()) addPieceToAcc(this.acc, piece, sq, 1, this.kings[0]!, this.kings[1]!);
   }
 
   /** Remove a piece from a square (bitboards and incremental totals). */
@@ -344,7 +358,6 @@ export class Board {
     this.mgPsq -= MG_TABLE[piece]![sq]!;
     this.egPsq -= EG_TABLE[piece]![sq]!;
     this.phase -= PHASE_W[piece & 7]!;
-    if (nnueActive()) addPieceToAcc(this.acc, piece, sq, -1, this.kings[0]!, this.kings[1]!);
   }
 
   /** Recompute NNUE accumulators from scratch. */
@@ -397,27 +410,53 @@ export class Board {
     if (!history || !history.moves.length) return;
     try {
       const temp = new Board(history.initialFen);
-      const lo = [temp.hashLo];
-      const hi = [temp.hashHi];
+      const buf = new Int32Array(256);
       for (const uci of history.moves) {
-        const legal = temp.legalMoves();
-        const move = legal.find((m) => moveToUci(m) === uci);
-        if (move === undefined) return;
-        if (!temp.makeMove(move)) return;
-        lo.push(temp.hashLo);
-        hi.push(temp.hashHi);
+        const count = temp.genMoves(buf, 0, false);
+        let found = false;
+        for (let index = 0; index < count; index++) {
+          const move = buf[index]!;
+          if (moveToUci(move) !== uci) continue;
+          found = temp.makeMove(move);
+          break;
+        }
+        if (!found) return;
+        if (temp.histPly === MAX_HISTORY - 1) temp.loadFen(temp.fen());
       }
       // Only use the seeded history when it reaches this exact position.
       if (temp.hashLo !== this.hashLo || temp.hashHi !== this.hashHi) return;
-      const count = Math.min(lo.length, MAX_HISTORY - MAX_PLY - 8);
-      for (let i = 0; i < count; i++) {
-        this.repLo[i] = lo[i]!;
-        this.repHi[i] = hi[i]!;
-      }
-      this.histPly = count - 1;
+      this.histPly = Math.min(temp.histPly, MAX_HISTORY - MAX_PLY - 8);
+      const start = temp.histPly - this.histPly;
+      this.repLo.set(temp.repLo.subarray(start, temp.histPly + 1));
+      this.repHi.set(temp.repHi.subarray(start, temp.histPly + 1));
     } catch {
       // A malformed history only loses repetition awareness, never the search.
     }
+  }
+
+  private legalEp(ep: number, side: number): boolean {
+    const pawn = pieceOf(side, PAWN);
+    const enemy = pieceOf(side ^ 1, PAWN);
+    const index = ((side ^ 1) << 6) | ep;
+    let sources = (PAWN_ATT_LO[index]! & this.bbLo[pawn]!) | (PAWN_ATT_HI[index]! & this.bbHi[pawn]!);
+    const captured = ep + (side === WHITE ? -8 : 8);
+    if (!sources || this.board[ep] || this.board[captured] !== enemy) return false;
+    // Both pawns disappear from the same rank. Test the actual occupancy:
+    // a pin mask alone misses horizontal discoveries and check evasions.
+    this.togglePiece(enemy, captured);
+    this.togglePiece(pawn, ep);
+    let legal = false;
+    while (sources && !legal) {
+      const bit = sources & -sources;
+      const from = (captured < 32 ? 31 : 63) - Math.clz32(bit);
+      this.togglePiece(pawn, from);
+      legal = !this.inCheck(side);
+      this.togglePiece(pawn, from);
+      sources ^= bit;
+    }
+    this.togglePiece(pawn, ep);
+    this.togglePiece(enemy, captured);
+    return legal;
   }
 
   computeHash(): void {
@@ -437,7 +476,7 @@ export class Board {
     lo ^= Z_CASTLE_LO[this.castling]!;
     hi ^= Z_CASTLE_HI[this.castling]!;
     // An ep square that no enemy pawn can capture does not change the legal moves.
-    if (this.ep >= 0 && epCapturePossible(this.ep, this.side, this.bbLo, this.bbHi)) {
+    if (this.ep >= 0 && this.legalEp(this.ep, this.side)) {
       lo ^= Z_EP_LO[this.ep]!;
       hi ^= Z_EP_HI[this.ep]!;
     }
@@ -490,13 +529,13 @@ export class Board {
     const queen = pieceOf(by, QUEEN);
     const diagLo = bLo[pieceOf(by, BISHOP)]! | bLo[queen]!;
     const diagHi = bHi[pieceOf(by, BISHOP)]! | bHi[queen]!;
-    if ((diagLo | diagHi) !== 0) {
+    if ((diagLo & DIAGONAL_LO[sq]!) | (diagHi & DIAGONAL_HI[sq]!)) {
       this.bishopAttacks(sq);
       if (((this.tmpLo & diagLo) | (this.tmpHi & diagHi)) !== 0) return true;
     }
     const strLo = bLo[pieceOf(by, ROOK)]! | bLo[queen]!;
     const strHi = bHi[pieceOf(by, ROOK)]! | bHi[queen]!;
-    if ((strLo | strHi) !== 0) {
+    if ((strLo & STRAIGHT_LO[sq]!) | (strHi & STRAIGHT_HI[sq]!)) {
       this.rookAttacks(sq);
       if (((this.tmpLo & strLo) | (this.tmpHi & strHi)) !== 0) return true;
     }
@@ -653,6 +692,30 @@ export class Board {
     return false;
   }
 
+  /** Stalemate test only for a side known not to be in check. */
+  isStalemateUnchecked(): boolean {
+    const side = this.side;
+    const king = this.kings[side]!;
+    const pawn = pieceOf(side, PAWN);
+    // Any push by a pawn off all king rays is a legal witness. Most nodes
+    // finish here, without generating a single move or touching undo state.
+    const low = this.bbLo[pawn]! & ~(DIAGONAL_LO[king]! | STRAIGHT_LO[king]!);
+    const high = this.bbHi[pawn]! & ~(DIAGONAL_HI[king]! | STRAIGHT_HI[king]!);
+    if (side === WHITE) {
+      if (((low << 8) & ~this.allLo) | (((high << 8) | (low >>> 24)) & ~this.allHi)) return false;
+    } else if (((high >>> 8) & ~this.allHi) | (((low >>> 8) | (high << 24)) & ~this.allLo)) return false;
+    let targetsLo = KING_ATT_LO[king]! & ~this.occLo[side]!;
+    let targetsHi = KING_ATT_HI[king]! & ~this.occHi[side]!;
+    // A ray through the old king square would already be giving check.
+    while (targetsLo || targetsHi) {
+      const target = targetsLo ? 31 - Math.clz32(targetsLo) : 63 - Math.clz32(targetsHi);
+      if (!this.isSquareAttacked(target, side ^ 1)) return false;
+      if (targetsLo) targetsLo ^= 1 << target;
+      else targetsHi ^= 1 << (target - 32);
+    }
+    return !this.hasLegalMove();
+  }
+
   /** Generate pseudo-legal moves for the side to move. */
   generateMoves(capturesOnly: boolean): number[] {
     const buf = new Int32Array(256);
@@ -668,7 +731,6 @@ export class Board {
    */
   genMoves(out: Int32Array, offset: number, capturesOnly: boolean): number {
     const us = this.side;
-    const them = us ^ 1;
     const ownLo = this.occLo[us]!;
     const ownHi = this.occHi[us]!;
     let n = 0;
@@ -710,7 +772,6 @@ export class Board {
     }
 
     if (!capturesOnly) n = this.genCastles(out, offset, n);
-    void them;
     return n;
   }
 
@@ -724,11 +785,9 @@ export class Board {
     if (b[one] === EMPTY) {
       if (one >> 3 === promoRank) {
         out[offset + count++] = encodeMove(sq, one, QUEEN, FLAG_PROMO);
-        if (!capturesOnly) {
-          out[offset + count++] = encodeMove(sq, one, ROOK, FLAG_PROMO);
-          out[offset + count++] = encodeMove(sq, one, BISHOP, FLAG_PROMO);
-          out[offset + count++] = encodeMove(sq, one, KNIGHT, FLAG_PROMO);
-        }
+        out[offset + count++] = encodeMove(sq, one, ROOK, FLAG_PROMO);
+        out[offset + count++] = encodeMove(sq, one, BISHOP, FLAG_PROMO);
+        out[offset + count++] = encodeMove(sq, one, KNIGHT, FLAG_PROMO);
       } else if (!capturesOnly) {
         out[offset + count++] = encodeMove(sq, one);
         if (sq >> 3 === startRank) {
@@ -757,7 +816,7 @@ export class Board {
       const e = this.ep;
       // An en passant capture needs the enemy pawn on the square behind the
       // target. A hand-written FEN can name an ep square with no such pawn.
-      if (this.board[e - dir] === pieceOf(them, PAWN)) {
+      if (this.board[e] === EMPTY && this.board[e - dir] === pieceOf(them, PAWN)) {
         const eLo = e < 32 ? PAWN_ATT_LO[idx]! : 0;
         const eHi = e >= 32 ? PAWN_ATT_HI[idx]! : 0;
         if (e < 32 ? ((eLo >>> e) & 1) !== 0 : ((eHi >>> (e - 32)) & 1) !== 0) {
@@ -819,8 +878,8 @@ export class Board {
     const them = this.side ^ 1;
     const oppLo = this.occLo[them]!;
     const oppHi = this.occHi[them]!;
-    let tLo = this.tmpLo & ~ownLo;
-    let tHi = this.tmpHi & ~ownHi;
+    let tLo = this.tmpLo & (capturesOnly ? oppLo : ~ownLo);
+    let tHi = this.tmpHi & (capturesOnly ? oppHi : ~ownHi);
     while (tLo) {
       const bit = tLo & -tLo;
       const to = 31 - Math.clz32(bit);
@@ -907,19 +966,10 @@ export class Board {
     const us = this.side;
     const them = us ^ 1;
     const piece = this.board[from]!;
-    if (!piece) return false;
+    if (!piece || colorOf(piece) !== us || typeOf(this.board[to]!) === KING) return false;
     const type = typeOf(piece);
     const undoIndex = this.histPly;
-    if (nnueActive()) {
-      if (this.accGen !== nnueGeneration()) this.refreshAcc();
-      const slotSize = nnueSlotSize();
-      if (!this.undoAcc || this.undoAcc.length !== MAX_HISTORY * slotSize) {
-        this.undoAcc = new Int16Array(MAX_HISTORY * slotSize);
-        this.undoAccGen = new Int32Array(MAX_HISTORY);
-      }
-      nnueSaveAcc(this.acc, this.undoAcc, undoIndex);
-      this.undoAccGen![undoIndex] = this.accGen;
-    }
+    if (nnueActive() && this.accGen !== nnueGeneration()) this.refreshAcc();
     const oldCastling = this.castling;
     const oldEp = this.ep;
     const oldHashLo = this.hashLo;
@@ -941,7 +991,7 @@ export class Board {
     let hi = oldHashHi;
     lo ^= Z_CASTLE_LO[oldCastling]!;
     hi ^= Z_CASTLE_HI[oldCastling]!;
-    if (oldEp >= 0 && epCapturePossible(oldEp, us, this.bbLo, this.bbHi)) {
+    if (oldEp >= 0 && this.legalEp(oldEp, us)) {
       lo ^= Z_EP_LO[oldEp]!;
       hi ^= Z_EP_HI[oldEp]!;
     }
@@ -995,11 +1045,6 @@ export class Board {
         lo ^= Z_PIECE_LO[rook]![rookFrom]! ^ Z_PIECE_LO[rook]![rookTo]!;
         hi ^= Z_PIECE_HI[rook]![rookFrom]! ^ Z_PIECE_HI[rook]![rookTo]!;
       }
-      // With king buckets, the moving side's own perspective uses its king's
-      // bucket; if the king entered another bucket, rebuild that accumulator.
-      if (nnueActive() && nnueKingBucketChanged(from, to, us)) {
-        this.refreshPerspective(us);
-      }
     }
     if (type === ROOK) {
       const clear = CASTLE_CLEAR[from]!;
@@ -1018,7 +1063,7 @@ export class Board {
 
     lo ^= Z_CASTLE_LO[this.castling]!;
     hi ^= Z_CASTLE_HI[this.castling]!;
-    if (newEp >= 0 && epCapturePossible(newEp, them, this.bbLo, this.bbHi)) {
+    if (newEp >= 0 && this.legalEp(newEp, them)) {
       lo ^= Z_EP_LO[newEp]!;
       hi ^= Z_EP_HI[newEp]!;
     }
@@ -1029,7 +1074,7 @@ export class Board {
     this.side = them;
     if (undoIndex + 1 >= MAX_HISTORY) {
       this.histPly = undoIndex + 1;
-      this.unmakeMove();
+      this.rollback(true);
       return false;
     }
     this.histPly = undoIndex + 1;
@@ -1037,18 +1082,43 @@ export class Board {
     this.repHi[this.histPly] = this.hashHi;
 
     if (this.isSquareAttacked(this.kings[us]!, them)) {
-      this.unmakeMove();
+      this.rollback(true);
       return false;
+    }
+    if (nnueActive()) {
+      this.undoAccGen ??= new Int32Array(MAX_HISTORY);
+      this.undoAccGen[undoIndex] = this.accGen;
+      const parent = this.currentAcc;
+      this.currentAcc = this.undoAcc[undoIndex] ?? new Int16Array(2 * NNUE_MAX_H);
+      this.undoAcc[undoIndex] = parent;
+      nnueMoveAcc(parent, this.currentAcc, this.kings, piece, from, placed, to, captured, capSq);
+      if (flags & FLAG_CASTLE) {
+        const rook = pieceOf(us, ROOK);
+        const base = us === WHITE ? 0 : 56;
+        const kingSide = (to & 7) === 6;
+        addPieceToAcc(this.acc, rook, base + (kingSide ? 7 : 0), -1, this.kings[0]!, this.kings[1]!);
+        addPieceToAcc(this.acc, rook, base + (kingSide ? 5 : 3), 1, this.kings[0]!, this.kings[1]!);
+      }
+      if (type === KING && nnueKingBucketChanged(from, to, us)) this.refreshPerspective(us);
     }
     return true;
   }
 
   unmakeMove(): void {
+    this.rollback(false);
+  }
+
+  private rollback(accUnchanged: boolean): void {
     if (this.histPly <= 0) return;
     const undoIndex = this.histPly - 1;
-    if (nnueActive() && this.undoAcc && this.undoAccGen) {
-      nnueRestoreAcc(this.acc, this.undoAcc, undoIndex);
+    if (this.undoAccGen?.[undoIndex]) {
+      const child = this.currentAcc;
+      this.currentAcc = this.undoAcc[undoIndex]!;
+      this.undoAcc[undoIndex] = child;
       this.accGen = this.undoAccGen[undoIndex]!;
+      this.undoAccGen[undoIndex] = 0;
+    } else if (!accUnchanged && nnueActive()) {
+      this.accGen = -1;
     }
     const move = this.undoMove[undoIndex]!;
     const from = moveFrom(move);
@@ -1104,11 +1174,11 @@ export class Board {
     this.nullHashLo[d] = this.hashLo;
     this.nullHashHi[d] = this.hashHi;
     this.nullEp[d] = this.ep;
-    this.nullHalfmove[d] = this.halfmove;
+    this.nullPly[d] = this.histPly;
     this.nullSide[d] = this.side;
     let lo = this.hashLo;
     let hi = this.hashHi;
-    if (this.ep >= 0 && epCapturePossible(this.ep, this.side, this.bbLo, this.bbHi)) {
+    if (this.ep >= 0 && this.legalEp(this.ep, this.side)) {
       lo ^= Z_EP_LO[this.ep]!;
       hi ^= Z_EP_HI[this.ep]!;
     }
@@ -1117,7 +1187,6 @@ export class Board {
     this.hashLo = lo | 0;
     this.hashHi = hi | 0;
     this.ep = -1;
-    this.halfmove++;
     this.side ^= 1;
   }
 
@@ -1126,18 +1195,35 @@ export class Board {
     this.hashLo = this.nullHashLo[d]!;
     this.hashHi = this.nullHashHi[d]!;
     this.ep = this.nullEp[d]!;
-    this.halfmove = this.nullHalfmove[d]!;
     this.side = this.nullSide[d]!;
   }
 
-  isRepetition(): boolean {
+  /** Unwind a timed-out search, including null moves without real undo slots. */
+  restoreRoot(rootPly: number): void {
+    while (this.nullDepth > 0) {
+      while (this.histPly > this.nullPly[this.nullDepth - 1]!) this.unmakeMove();
+      this.unmakeNull();
+    }
+    while (this.histPly > rootPly) this.unmakeMove();
+  }
+
+  /** Two occurrences break an in-tree cycle. Pre-root history needs three. */
+  isRepetition(rootPly = 0): boolean {
     const ply = this.histPly;
-    const limit = Math.min(this.halfmove, ply);
-    for (let i = 2; i <= limit; i += 2) {
+    const start = this.nullDepth ? this.nullPly[this.nullDepth - 1]! + 1 : 0;
+    const limit = Math.min(this.halfmove, ply - start);
+    let matched = false;
+    for (let i = 4; i <= limit; i += 2) {
       const idx = ply - i;
-      if (this.repLo[idx] === this.hashLo && this.repHi[idx] === this.hashHi) return true;
+      if (this.repLo[idx] !== this.hashLo || this.repHi[idx] !== this.hashHi) continue;
+      if (idx >= rootPly || matched) return true;
+      matched = true;
     }
     return false;
+  }
+
+  isThreefoldRepetition(): boolean {
+    return this.isRepetition(this.histPly);
   }
 
   isInsufficientMaterial(): boolean {

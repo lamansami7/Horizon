@@ -10,6 +10,7 @@
 // result is returned from the side-to-move perspective.
 
 import { getNnueBlend, getNnueModel, nnueActive, nnueEvaluate } from "./nnue";
+import { KPK } from "./kpk_data";
 import {
   BISHOP,
   BLACK,
@@ -165,10 +166,6 @@ export function pawnAttackBits(pLo: number, pHi: number, color: number): [number
 const POP16 = new Uint8Array(65536);
 for (let i = 1; i < 65536; i++) POP16[i] = POP16[i >> 1]! + (i & 1);
 
-function popcnt(x: number): number {
-  return POP16[x & 0xffff]! + POP16[(x >>> 16) & 0xffff]!;
-}
-
 function pop2(lo: number, hi: number): number {
   return POP16[lo & 0xffff]! + POP16[(lo >>> 16) & 0xffff]! + POP16[hi & 0xffff]! + POP16[(hi >>> 16) & 0xffff]!;
 }
@@ -181,23 +178,44 @@ function kingDanger(units: number): number {
   return d;
 }
 
+let kpkBits: string | undefined;
+
+/** Theoretical draw, not a claimable draw. Never turn a table win into a
+ * mate score or override the real fifty-move clock. */
+export function isKpkDraw(board: Board): boolean {
+  if (board.phase !== 0) return false;
+  const blackPawn = pieceOf(BLACK, PAWN);
+  const low = board.bbLo[PAWN]! | board.bbLo[blackPawn]!;
+  const high = board.bbHi[PAWN]! | board.bbHi[blackPawn]!;
+  if (pop2(low, high) !== 1) return false;
+  const square = low ? 31 - Math.clz32(low) : 63 - Math.clz32(high);
+  const owner = board.board[square]! >> 3;
+  const flip = (owner ? 56 : 0) ^ ((square & 7) > 3 ? 7 : 0);
+  const pawn = square ^ flip;
+  const own = board.kings[owner]! ^ flip;
+  const other = board.kings[owner ^ 1]! ^ flip;
+  const slot = (((pawn >> 3) - 1) * 4 + (pawn & 7)) * 8192 + (board.side ^ owner) * 4096 + own * 64 + other;
+  kpkBits ??= atob(KPK);
+  return (kpkBits.charCodeAt(slot >> 3) & (1 << (slot & 7))) === 0;
+}
+
 /** Evaluation used by search: NNUE when enabled with a valid model, classical otherwise. */
 export function evaluate(board: Board): number {
   if (nnueActive()) {
+    const w = getNnueBlend();
+    if (w === 0) return evaluateClassical(board);
     const score = nnueEvaluate(board);
     if (score !== null) {
-      const w = getNnueBlend();
       const residual = getNnueModel()?.residual ?? 0;
       if (residual > 0) {
         // Residual models predict a correction on top of classical evaluation.
-        if (w === 0) return evaluateClassical(board);
         const classical = evaluateClassical(board);
-        const mixed = classical + residual * w * score;
+        // Reserve the mate band for search, even for extreme custom scales.
+        const mixed = Math.max(-28999, Math.min(28999, classical + residual * w * score));
         return mixed >= 0 ? Math.round(mixed) : -Math.round(-mixed);
       }
       if (w === 1) return score;
       const classical = evaluateClassical(board);
-      if (w === 0) return classical;
       // Symmetric rounding keeps the blended score antisymmetric.
       const mixed = classical + w * (score - classical);
       return mixed >= 0 ? Math.round(mixed) : -Math.round(-mixed);
@@ -243,6 +261,7 @@ export function evaluateClassical(board: Board): number {
 
 /** Classical evaluation computed from the board without the cache. */
 export function evaluateClassicalFresh(board: Board): number {
+  if (board.phase === 0 && isKpkDraw(board)) return 0;
   const bbLo = board.bbLo;
   const bbHi = board.bbHi;
   let mg = board.mgPsq;

@@ -15,8 +15,8 @@
 //
 // Usage: bun scripts/nnue-validate.mjs [--val file.jsonl] [--run-dir dir] [--depth 9]
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { Board, moveToUci } from "../src/lib/horizon/board.ts";
 import { evaluate, evaluateClassical } from "../src/lib/horizon/eval.ts";
 import {
@@ -120,6 +120,7 @@ const h = model.hidden;
 
 const sampleFens = [];
 const sampleRecords = [];
+if (process.argv.includes("--val") && !existsSync(valFile)) throw new Error(`Missing validation file: ${valFile}`);
 if (existsSync(valFile)) {
   const lines = readFileSync(valFile, "utf8").split("\n").filter(Boolean);
   // Deterministic stride sample.
@@ -220,6 +221,8 @@ check("runtime inference equals reference integer inference", mismatch === 0, `c
     const whiteSide = parts[1] !== "b";
     const flippedParts = parts.slice();
     flippedParts[1] = whiteSide ? "b" : "w";
+    // EP belongs only to the original side. It is not a network input.
+    flippedParts[3] = "-";
     const bB = new Board(flippedParts.join(" "));
     bB.refreshAcc();
     const sW = evaluate(bW);
@@ -297,6 +300,7 @@ check("runtime inference equals reference integer inference", mismatch === 0, `c
 
 /* 6. Agreement with classical evaluation ----------------------------- */
 {
+  setNnueBlend(1);
   let sumSq = 0;
   let sumAbs = 0;
   let sum = 0;
@@ -317,7 +321,8 @@ check("runtime inference equals reference integer inference", mismatch === 0, `c
   const stats = nn
     ? { n: nn, rmse: Number(Math.sqrt(sumSq / nn).toFixed(2)), mae: Number((sumAbs / nn).toFixed(2)), bias: Number((sum / nn).toFixed(2)), maxAbs }
     : null;
-  check("agreement with classical measured", nn === 0 || (stats !== null && Number.isFinite(stats.mae) && stats.mae < 400), JSON.stringify(stats));
+  if (existsSync(valFile)) check("agreement with classical measured", stats !== null && Number.isFinite(stats.mae) && stats.mae < 400, JSON.stringify(stats));
+  else console.log("SKIP agreement with classical: no validation data; supply --val");
   var agreement = stats;
 }
 
@@ -348,8 +353,7 @@ check("runtime inference equals reference integer inference", mismatch === 0, `c
   // Optional: compare the exported float checkpoint with the bundled int8 model.
   if (existsSync(join(runDir, "checkpoint.bin")) && existsSync(join(runDir, "config.json"))) {
     const cfg = JSON.parse(readFileSync(join(runDir, "config.json"), "utf8"));
-    const rcfg = JSON.parse(readFileSync(join(runDir, "config.json"), "utf8"));
-    if (rcfg.hidden === h && (rcfg.buckets ?? 1) === model.buckets) {
+    if (cfg.hidden === h && (cfg.buckets ?? 1) === model.buckets) {
       const raw = readFileSync(join(runDir, "checkpoint.bin"));
       const fl = new Float32Array(raw.buffer, raw.byteOffset, raw.byteLength / 4);
       const P1 = NNUE_INPUTS * model.buckets * h;
@@ -519,6 +523,7 @@ let speed = null;
     "r1bq1rk1/pp2bppp/2n1pn2/2pp4/2PP4/2N1PN2/PP2BPPP/R1BQ1RK1 w - - 0 9",
     "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
   ];
+  setNnueBlend(1);
   const best = { cls: 0, nnue: 0 };
   const nodes = { cls: 0, nnue: 0 };
   for (const fen of positions) {
@@ -553,6 +558,7 @@ let speed = null;
     nnueNps: Math.round(nodes.nnue / (best.nnue / 1000)),
   };
   console.log("speed", JSON.stringify(speed));
+  setNnueBlend(NNUE_MODEL_META.blend ?? 1);
 }
 
 const summary = {
@@ -567,6 +573,7 @@ const summary = {
   status: nnueStatus(),
   timestamp: new Date().toISOString(),
 };
+mkdirSync(dirname(outFile), { recursive: true });
 writeFileSync(outFile, JSON.stringify(summary, null, 2));
 console.log(failures.length === 0 ? `ALL NNUE CHECKS PASSED -> ${outFile}` : `FAILURES: ${failures.join("; ")}`);
 process.exit(failures.length === 0 ? 0 : 1);

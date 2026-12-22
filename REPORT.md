@@ -1,4 +1,256 @@
-# Horizon Engine Report — Complete Audit and Next-Level Pass (December 21, 2026)
+# Horizon engine report — December 22, 2026
+
+## Final engineering report — December 22, 2026
+
+This pass started at commit `c3d006a`. It changed engine, training, harness
+and documentation files. No runtime dependency was added. No Stockfish source
+was used. The classical evaluator stays the default and the bundled NNUE model
+is unchanged. All logs and training artifacts are ignored under `.anchors/`.
+
+### 1. Overall results
+
+- **Chess correctness:** fixed en-passant hashing/legality, strict FEN
+  validation, root/internal/threefold repetition, fifty-move and null-move
+  history, quiescence stalemate scores, underpromotion generation, and abort
+  restore.
+- **Search and TT:** fixed the incomplete TT key and evaluator/clock leakage,
+  added `hashMb` (13, 26 or 52 MiB), retained full 64-bit keys, normalized
+  mate scores, fixed mate-distance pruning, fixed SEE attacker order, filled
+  quiescence PVs, stopped scanning dead quiet tails, and added exact KPK draw
+  knowledge.
+- **NNUE:** added fused accumulator updates and frame swapping, exact 507/507
+  inference checks, and a 1.11x isolated median speedup with identical nodes,
+  calls and PVs (first noisy run 1.45x). NNUE is still optional and off by
+  default.
+- **Training:** feature-equivalent deduplication, game-level split enforcement,
+  teacher provenance, explicit mirror-policy handling, and run verification
+  (`nnue-check-run.mjs`). Two pilot models were trained and rejected for
+  bundling: both had worse holdout error and lost every game in small matches.
+- **Tactics:** custom 14-position suite went from 13/14 to 14/14 at depth 5;
+  the fixed miss is a queen sacrifice leading to mate in two.
+- **No strength claim:** all matches are too small to prove a rating gain.
+  Horizon still does not beat Stockfish.
+
+### 2. Search improvements
+
+- TT now verifies all 64 key bits (the low 20+ index bits, the other 12 low
+  bits stored above the move, and all 32 high bits). Flags are disabled when
+  the clamped halfmove clock differs, so a cached win cannot cross the
+  fifty-move boundary. The table is cleared when the evaluator, model or
+  blend changes. Entry layout is 13 bytes per slot, with generation aging,
+  depth/flag protection, and mate-distance normalization.
+- `TranspositionTable` is exported and selectable via `hashMb`. Default is
+  26 MiB; `13` is available for low-memory workers. Search is deterministic
+  and reuses the table only for equivalent evaluation state.
+- Added exact KPK draw recognition from a 24 KiB generated bitset. It is a
+  theoretical draw, not a claim check: it does not alter game-over rules,
+  checkmate priority, or the fifty-move clock.
+- Quiescence rejects stalemate before stand-pat or static cutoffs. Capture
+  generation now also emits quiet underpromotions. A capture that escaped
+  check is not statically pruned on the following ply, preserving mating
+  follow-ups after sacrifices.
+- Fixed `seeLva` choosing a diagonal queen before an available rook, removed
+  unnecessary SEE un-toggles, and dropped the duplicated `isLosingCaptureQ`.
+- Fixed aspiration/PV bookkeeping and timeout unwinding (`restoreRoot` also
+  removes null-move frames). Root draw positions return a legal move with a
+  0.00 score instead of an empty move. A 1 ms timeout still returns a legal
+  fallback.
+- A quiet tail is broken once futility/LMP prunes its first move; captures and
+  promotions are ordered ahead, so this does not skip tactical moves.
+
+Measured search/playing results (all 50 distinct openings, both colours):
+
+| Build / control | Games | Score | W-D-L | Notes |
+| --- | ---: | ---: | --- | --- |
+| Pre-final pass vs `c3d006a`, 100 ms | 100 | **47.0%** | 27-40-33 | paired Hoeffding 95% [27.8, 66.2]; new depth 8.46 vs 7.46; nodes 14,488 vs 14,565; NPS 134.7k vs 133.3k |
+| Post-sacrifice-fix build vs `c3d006a`, fixed depth 3 | 100 | **47.0%** | 28-38-34 | paired normal 95% [40.3, 53.7]; 1,020 vs 940 nodes/move; 268.7k vs 251.3k NPS |
+| Post-sacrifice-fix build vs `c3d006a`, 100 ms | 12 | **45.8%** | 3-5-4 | small check; depth 8.88 vs 8.44; nodes 20,619 vs 18,992 |
+| Post-sacrifice-fix build vs `c3d006a`, 250 ms | 2 | **50.0%** | 0-2-0 | too small to interpret |
+| Post-sacrifice-fix build vs `c3d006a`, 1000 ms | 2 | **50.0%** | 0-2-0 | too small to interpret |
+| Post-sacrifice-fix build vs Stockfish 19, 100 ms, depth cap 64 | 4 | **12.5%** | 0-1-3 | too small to estimate strength |
+
+The 100-game runs used the pass build before the final check-capture/draw
+cleanups. No playing-strength improvement is established. The evidence is
+correctness, reliability, and speed.
+
+### 3. Evaluation improvements
+
+- Added exact KPK theoretical draw detection. All 165,676 legal normalized
+  states were verified against brute-force move generation (111,282 wins).
+- Corrected classical cache and NNUE cache isolation, lazy NNUE cache
+  allocation, blend zero fast path, and residual score clamping.
+- Did not add unmeasured classical terms. Known limits remain: doubled
+  passed pawns get double bonus and the bishop-pair bonus does not check
+  bishop-square colour. These need isolated A/B tests.
+
+Pilot held-out accuracy (labels are **Horizon depth-3 search**, not Stockfish;
+1,636 positions / 20 unseen games, dev 5,181 positions / 64 games):
+
+| Evaluator | RMSE (cp) | MAE (cp) | Quiet <150 RMSE |
+| --- | ---: | ---: | ---: |
+| Classical | **153.32** | **84.80** | 130.5 |
+| Bundled b6-h32, pure | 204.50 | 139.14 | 136.3 |
+| Bundled b6-h32 + classical 0.5 | 167.35 | 104.77 | 125.6 |
+| Pilot b1-h16, pure / mix 0.5 | 390.19 / 232.42 | 263.97 / 160.32 | 112.4 / 94.3 |
+| Pilot b6-h16, pure / mix 0.5 | 424.05 / 246.92 | 283.67 / 168.60 | 101.1 / 86.2 |
+
+The pilot models fit the small Horizon-label set poorly. They are not bundled.
+The independent-Stockfish holdout results in the historical NNUE reports stay
+exploratory, as those documents already state.
+
+### 4. NNUE improvements
+
+- **Accumulator update:** `nnueMoveAcc` combines the parent frame, piece
+  removal/addition and capture into one write per hidden unit. Reference
+  frames are swapped instead of copying all accumulators on every move.
+  Castling and king-bucket changes refresh only the affected perspective.
+  Frame arrays are allocated lazily. `nnueEvaluate` allocates its 3 MiB cache
+  on first use instead of in classical mode.
+- **Correctness:** runtime equals trainer integer inference on 507 positions;
+  accumulator drift is 0 over 210 positions and synthetic 1/6/16/64-bucket
+  playouts; corruption, fallback, cache clear and antisymmetry checks pass.
+- **Speed:** fixed-depth-6 paired runs with identical nodes, calls and PVs:
+  median **260.5 -> 235.4 ms (1.11x)**; the first run on a noisy VM was
+  363.4 -> 250.4 ms (1.45x). In the final `nnue-speed` run (depth 6, 4
+  positions, 5 rounds), classical was 766.8 ms / 169,490 nodes / 221k NPS;
+  pure NNUE was 1,274.2 ms / 284,685 nodes / 223k NPS. Different node counts
+  make that NPS ratio only a rough estimate. `make+unmake` microbench (20,000
+  iterations): 4.8 ms classical vs 10.7 ms with NNUE active; cached evaluate
+  0.6 vs 0.8 ms.
+- The bundled model remains `horizon-nnue-v4-static-b6-h32` (147,488 int8
+  weights). NNUE remains off by default until a credible 96+ game A/B at
+  realistic time controls shows a gain.
+
+### 5. Tactical strength
+
+`bun run tactics` runs a fixed 14-position suite at depth 5 and verifies every
+PV with chess.js. Baseline `c3d006a`: **13/14** (missed `Qc4-g8!` sacrifice
+leading to `Nf7#`). After fixes: **14/14**; total nodes 8,303 (baseline
+88,726 on the same suite). At depth 1: baseline 11/14, final 12/14 (fixed
+stalemate underpromotion `c8=R`). This is our own suite, not an external
+benchmark. The suite tests mates, forks, pins, skewers, discovered attacks,
+promotion, en passant and quiet mating moves.
+
+### 6. Performance
+
+- Full `PERFT_DEEP=1`: all 30 cases pass (startpos through depth 5, Kiwipete
+  and others through depth 4), 6,723 restore checks, 0 errors.
+- `bun run verify`: 300 games / 20,772 positions, 0 move/hash/symmetry/unmake
+  errors; NNUE 80 games / 4,738 positions, 0 accumulator/value/unmake errors.
+- `bun run benchmark`: all checks pass; opening search reached depth 11 in
+  1.473 s (376,832 nodes, 255,922 NPS) on this Celeron VM.
+- NNUE cache is now lazy; TT is configurable down to 13 MiB. Browser worker
+  cancellation now settles pending `ready()` and request promises.
+- Headless Chromium 160 module-worker smoke check (real `Worker`, Vite,
+  `Engine`): passed queued startup/cancel, depth progression [1..5], NNUE
+  switch, exact node repeatability, 1 ms stop, KPK 0.00 and invalid-FEN error.
+  This check ran after the wrapper changes; later edits were search-only and
+  are covered by unit/integration tests.
+
+### 7. Playing strength
+
+No Elo is estimated. All scores below use paired openings and both colours:
+
+| Match | Score | W-D-L | Sample | Interpretation |
+| --- | ---: | --- | ---: | --- |
+| Pass build vs `c3d006a`, 100 ms | 47.0% | 27-40-33 | 100 | no gain shown |
+| Post-fix build vs `c3d006a`, depth 3 | 47.0% | 28-38-34 | 100 | no gain shown |
+| Post-fix build vs `c3d006a`, 100 ms | 45.8% | 3-5-4 | 12 | check only |
+| Post-fix build vs `c3d006a`, 250 / 1000 ms | 50.0% / 50.0% | 0-2-0 / 0-2-0 | 2 / 2 | uninformative |
+| Post-fix build vs Stockfish 19, 100 ms | 12.5% | 0-1-3 | 4 | uninformative |
+| Bundled NNUE 0.5 vs classical, depth 3 | 75.0% | 2-2-0 | 4 | uninformative |
+| Bundled NNUE 0.5 vs classical, 100 ms | 50.0% | 1-0-1 | 2 | uninformative |
+| Pure bundled NNUE vs classical, depth 3 | 12.5% | 0-1-3 | 4 | uninformative |
+| Pilot b1 mix vs classical, depth 3 | 0.0% | 0-0-4 | 4 | rejected |
+| Pilot b6 mix vs classical, depth 3 | 0.0% | 0-0-4 | 4 | rejected |
+
+The previous round's NNUE-blend-vs-classical result (42.7% at 100 ms) still
+stands. Classical stays the default.
+
+### 8. Testing
+
+Final checks: `bun run typecheck` pass; `bun run test` **78/78** (52 original
+and 26 new regression tests in 2 files); `PERFT_DEEP=1 bun run perft` pass;
+`bun run verify` pass; `bun run kpk` pass; `bun run tactics` 14/14;
+`bun scripts/nnue-validate.mjs --val .anchors/experiment/dev.jsonl --depth 6`
+all checks pass; `bun scripts/nnue-speed.mjs --depth 6 --rounds 5` pass;
+`bun scripts/nnue-check-run.mjs` validates both pilot exports; browser smoke
+pass (see above). `git diff --check` is clean. No credentials or secrets are
+present in the diff; `.anchors/` is ignored.
+
+New/changed committed tools: `scripts/openings.mjs` (50 distinct openings),
+`scripts/match-summary.mjs` (pair-aware summary), `scripts/tactics.mjs`,
+`scripts/kpk.mjs`, `scripts/compare-engine.mjs`, `scripts/nnue-check-run.mjs`,
+and fixes to the arena/training/validation/verify/perft scripts.
+`scripts/sf-arena.mjs` now uses the shared 50 openings, raises Horizon's
+default depth cap from 12 to 64 (still time-controlled), and clears the table
+at each new game.
+
+### 9. Remaining weaknesses
+
+- Playing strength is not proven to have increased. A credible small-change
+  test needs several hundred games at 250-1000 ms, which was not practical on
+  this 2-core Celeron session.
+- NNUE still loses to classical at real time controls and its held-out labels
+  here are only Horizon depth 3. A stronger Stockfish-labelled dataset and
+  faster SIMD/WASM accumulator updates are needed.
+- Classical evaluation still has uncalibrated terms and known double counting
+  (doubled passers, same-colour bishop pair). No eval weights were retuned.
+- No opening book, no endgame tablebases, no multi-threading, no repetition
+  claim API (threefold and fifty-move are treated as automatic draws).
+- The transposition table stores a clamped halfmove clock but the deeper
+  fifty-move rule is still an approximation during search.
+- Browser smoke requires a local dev server and Chromium; no GUI bundle test
+  is in the repo.
+- A final full 100-game A/B was not rerun after the last tiny search cleanups.
+
+### 10. Next priorities
+
+1. Run a 200-400 game, 250-1000 ms A/B of this tree against `c3d006a`.
+2. Add an external tactical suite (200+ positions with solutions) and compare
+   fixed-depth solve rates before/after search changes.
+3. Build a larger independent Stockfish-labelled dataset (>500k positions,
+   game-level holdout) and retrain the bundled NNUE architecture.
+4. Add richer NNUE inputs (mobility, threats, king safety) with controlled
+   matched evaluations of accuracy and playing strength.
+5. Optimize NNUE accumulator updates further (SIMD/WASM or chunked loops) and
+   measure on the Chromebook target.
+6. Fix/calibrate classical doubled-passer and bishop-pair terms one at a time.
+7. Improve move ordering (TT/capture/killer/countermove tuning) with measured
+   nodes-to-depth and solve-rate gains.
+8. Add endgame knowledge/tablebase probe with safe missing-file fallback.
+9. Add race-free browser worker stress tests to CI.
+10. Evaluate search improvements only behind A/B gates; keep all negative
+    results documented.
+
+## Pre-change audit of `c3d006a`
+
+## Pre-change audit of `c3d006a`
+
+This checkout has 43 tracked files. The engine runs synchronously in one worker.
+`engine.ts` posts FEN plus optional UCI history to `worker.ts`; `search.ts` owns
+iterative deepening, PVS, aspiration, MultiPV, TT and SEE. `board.ts` combines a
+mailbox with split bitboards, undo, Zobrist keys, material/PST and NNUE state.
+Ray and leaper masks drive pseudo-legal generation; make/unmake tests king
+safety, including pins and double checks. `eval.ts` tapers `tables.ts` plus
+positional terms, or blends the quantized `nnue.ts` model. Training, export,
+validation and arenas are offline scripts. No book, tablebases or native engine
+are in the playing path. The historic training data and checkpoints are not in Git.
+
+| Severity | Evidence at the baseline | Risk / priority |
+| --- | --- | --- |
+| Critical | The shared TT probes only the upper 32 key bits plus the low 21 index bits. It ignores the evaluator, installed model, blend and halfmove clock. After warming KQK at clock 0, `Qg1-a1` still scored +1076 at clock 98, depth 3, though every reply draws. | Incorrect cutoffs across searches, including in a persistent worker. |
+| High | Quiescence allows stand pat in stalemate. `7k/5Q2/6K1/8/8/8/8/8 b - - 0 1` scored −1079. In `8/k1P5/2K5/8/8/8/8/8 w - - 0 1` depth 1 chose stalemating `c8=Q` over `c8=R`. | Check legal mobility before stand pat and static cutoffs. Quiet underpromotions were also omitted in capture mode. |
+| High | EP hash tests only pawn geometry, not king safety or victim presence; a pinned e5 pawn changes the key even though it cannot take on d6. Occupied EP targets can corrupt undo. Missing or duplicate kings, invalid sides and counters pass parsing. | False repetition negatives, invalid input and state corruption. |
+| High | A second occurrence anywhere is scored as a draw, including pre-root game history. Null moves advance the fifty-move clock and can cross the real history. An exception on timeout skips unmake in every active stack frame. | False draws and an unsafe reusable search object. |
+| High | Training dedupes full FEN, but the network sees neither move counters nor castling/EP. Mirrored copies can cross splits. One missing game id switches the entire split to chunks. Direct trainer export omits residual/blend metadata. | Leakage, misleading metrics and inconsistent deployed predictions. |
+| Medium | Search always scores all moves, then repeatedly scans even a fully prunable quiet tail. Sliding checks trace rays when no slider is aligned. SEE can select a diagonal queen before a rook. TT hits and quiescence can truncate PVs. | Wasted work, ordering and tactical risk; do not add stronger pruning on speculation. |
+| Medium | Incremental NNUE touches both rows on every insertion/removal even on FEN load before full refresh. Every active board reserves 2048 undo frames. The unused neural cache takes 3 MiB in classical mode. | Expensive on this two-core Celeron. Validate exact outputs before keeping speed changes. |
+| Medium | Classical scores include tempo, mobility, king attacks, shields, outposts and passers, but credit both doubled passers and same-colour bishop pairs; no exact pawn-ending oracle. | Static advantages can be illusory. Avoid adding correlated uncalibrated terms. |
+| Medium | A/B cycles 12 openings and carries TT across games. Distinct opening strings in the neural arena can transpose. Speed runs use an implicit 1 s deadline; missing validation data can print a passing null metric. | Misleading sample sizes and incomplete-depth comparisons. |
+| Low | The browser has a restart watchdog and ping protocol but tests simulate the worker. A cancelled startup can strand a caller waiting for readiness. | Test a real module worker, cancellation and subsequent recovery. |
+
+## Historical report — December 21, 2026
 
 This report covers a complete audit of the Horizon engine and a controlled
 improvement pass. The work is committed on branch `freebuff/05bf43e05a2bf3d2b46bc13d`

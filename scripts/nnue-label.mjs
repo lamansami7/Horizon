@@ -135,7 +135,7 @@ async function main() {
     }
     appendFileSync(
       outFile,
-      JSON.stringify({ game: rec.game ?? null, ply: rec.ply ?? 0, fen: rec.fen, cp: score }) + "\n",
+      JSON.stringify({ game: rec.game ?? null, ply: rec.ply ?? 0, fen: rec.fen, cp: score, teacher: `${engineId || enginePath} depth ${depth} (mate capped at 1400)` }) + "\n",
     );
     labeled++;
     if (labeled % 2000 === 0) {

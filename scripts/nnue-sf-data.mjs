@@ -120,7 +120,15 @@ async function query(fen) {
 }
 
 sf.stdin.write("uci\n");
-await readUntil((l) => l === "uciok");
+async function readHandshake() {
+  let id = "";
+  for (;;) {
+    const line = await nextLine();
+    if (line.startsWith("id name ")) id = line.slice(8);
+    if (line === "uciok") return id;
+  }
+}
+const engineId = await readHandshake();
 sf.stdin.write("setoption name Threads value 1\nsetoption name Hash value 32\nsetoption name UCI_LimitStrength value false\nisready\n");
 await readUntil((l) => l === "readyok");
 
@@ -157,13 +165,13 @@ for (let g = 0; g < games; g++) {
   }
   for (let ply = 0; ply < maxPlies; ply++) {
     const legal = board.legalMoves();
-    if (!legal.length || board.isRepetition() || board.isDrawByRule()) break;
+    if (!legal.length || board.isThreefoldRepetition() || board.isDrawByRule()) break;
     const fullPly = board.fullmove * 2 - (board.side === 0 ? 1 : 0);
     const { cp, mate, best } = await query(board.fen());
     positions++;
     if (fullPly >= minPly && mate === null && cp !== null && best && best !== "(none)") {
       if (Math.abs(cp) <= scoreCap) {
-        outLines.push(JSON.stringify({ game: gameId, ply: fullPly, fen: board.fen(), cp }));
+        outLines.push(JSON.stringify({ game: gameId, ply: fullPly, fen: board.fen(), cp, teacher: `${engineId} depth ${depth}` }));
         written++;
       } else skipped++;
     } else if (fullPly >= minPly) skipped++;

@@ -5,6 +5,28 @@ Date: December 21, 2026. Branch `freebuff/05bf43e05a2bf3d2b46bc13d` (base
 use the relative figures and the microbenchmarks. All benchmarks use
 `fresh: true` (empty transposition table at each search).
 
+## December 22, 2026 update — accumulator fusion and lazy cache
+
+The current tree replaces per-ply accumulator copying with fused
+`nnueMoveAcc` updates plus frame-reference swapping; the NNUE cache is now
+allocated lazily. Isolated fixed-depth-6 runs used identical search code and
+model weights, only swapping the pre-fusion and fused accumulator paths:
+
+- First paired run (7 rounds, 6 positions, 65,594 nodes): same moves/PVs,
+  calls 35,688, fail-highs 28,029; median **363.4 -> 250.4 ms (1.45x)**.
+- Final-tree paired rerun (same workload): same nodes/moves/PVs/calls;
+  median **260.5 -> 235.4 ms (1.11x)**.
+- `bun scripts/nnue-speed.mjs --depth 6 --rounds 5` with final code:
+  classical 766.8 ms / 169,490 nodes / 221k NPS; pure bundled NNUE 1,274.2
+  ms / 284,685 nodes / 223k NPS. Node counts differ, so the NPS ratio is only
+  approximate. Microbench (20,000 make/unmake): 4.8 ms classical vs 10.7 ms
+  with NNUE active; cached evaluate 0.6 vs 0.8 ms.
+
+The VM is shared and varies by 5-25%, as the original note says. The reliable
+claim is the paired direction with identical search output (1.11x-1.45x), not
+an exact universal speed factor. The historical NNUE 2.0 tables below remain
+the earlier benchmark record.
+
 ## 1. Search speed at fixed depth 8
 
 Four positions (opening, early middlegame, rook endgame, Kiwipete), 3 paired

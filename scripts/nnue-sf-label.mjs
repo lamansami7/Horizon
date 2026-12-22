@@ -111,7 +111,16 @@ let skipped = 0;
 let positions = 0;
 const t0 = Date.now();
 sf.stdin.write("uci\n");
-await readUntil((l) => l === "uciok");
+async function readHandshake() {
+  let id = "";
+  for (;;) {
+    const line = await nextLine();
+    if (line.startsWith("id name ")) id = line.slice(8);
+    if (line === "uciok") return id;
+  }
+}
+const engineId = await readHandshake();
+const teacher = `${engineId} ${staticMode ? "static eval" : nodes > 0 ? `nodes ${nodes}` : `depth ${depth}`}`;
 sf.stdin.write("setoption name Threads value 1\nsetoption name Hash value 32\nsetoption name UCI_LimitStrength value false\nisready\n");
 await readUntil((l) => l === "readyok");
 for (const rec of mine) {
@@ -132,7 +141,7 @@ for (const rec of mine) {
   if (cp === null || Math.abs(cp) > cap) {
     skipped++;
   } else {
-    outLines.push(JSON.stringify({ game: rec.game, ply: rec.ply, fen: rec.fen, cp }));
+    outLines.push(JSON.stringify({ game: rec.game, ply: rec.ply, fen: rec.fen, cp, teacher }));
     written++;
   }
   if (positions % 5000 === 0) {

@@ -59,8 +59,10 @@ for (let r = 0; r < rounds; r++) {
     let ms = 0;
     let nodes = 0;
     for (const fen of FENS) {
-      const res = searchPosition(fen, { depth, multipv: 1, fresh: true });
-      ms += res.elapsedMs;
+      const started = performance.now();
+      const res = searchPosition(fen, { depth, movetime: 600000, multipv: 1, fresh: true });
+      ms += performance.now() - started;
+      if (res.depth !== depth) throw new Error(`Incomplete depth ${res.depth}/${depth}: ${fen}`);
       nodes += res.nodes;
     }
     const t = totals.get(spec.name) ?? { ms: 0, nodes: 0 };

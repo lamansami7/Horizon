@@ -4,12 +4,36 @@ Date: December 21, 2026. Branch `freebuff/05bf43e05a2bf3d2b46bc13d` (base
 `f81ed3a`). One standard error is `100 * sqrt(p * (1 - p) / n)` percentage
 points.
 
+## December 22, 2026 update — harness fixes and small checks
+
+The harness now has 50 distinct opening positions (100 opening-colour pairs),
+imports them from `scripts/openings.mjs`, defaults to one unsharded run, clears
+the table at each side's first move, and throws on illegal/void games instead
+of silently continuing. `scripts/match-summary.mjs` aggregates shards with
+pair-aware intervals.
+
+- Classical/classical A/B (post-sacrifice-fix build vs `c3d006a`): 100 games
+  at 100 ms, **47.0%** (27-40-33), paired Hoeffding 95% [27.8, 66.2]; 100 games
+  at fixed depth 3, **47.0%** (28-38-34), paired normal 95% [40.3, 53.7].
+  No strength gain is shown.
+- Final small checks: 12 games at 100 ms **45.8%** (3-5-4), 2 games at 250 ms
+  **50.0%** (0-2-0), 2 games at 1000 ms **50.0%** (0-2-0), and 4 games against
+  Stockfish 19 at 100 ms **12.5%** (0-1-3). These are too small to interpret.
+- Bundled NNUE (blend 0.5) vs classical: 3/4 at fixed depth 3 and 1/2 at
+  100 ms; pure bundled NNUE: 0/2 at 100 ms. Too small to interpret.
+- Pilot models (Horizon depth-3 labels, see `NNUE_TRAINING_REPORT.md`): b1 mix
+  and b6 mix each 0/4 at depth 3 and 0/2 at 100 ms vs classical. Rejected.
+
+Classical stays the default; NNUE stays optional. All historical match tables
+below remain as recorded, with the caveat that their earlier opening lists
+were shorter.
+
 ## 1. Match setup
 
 - Harness: `scripts/nnue-match.mjs` + `scripts/nnue-engine-server.mjs`. Each
   side runs in its own engine process with its own transposition table and
   evaluation caches, like two separate engines.
-- Openings: paired openings with both colours. The harness now has 48
+- Openings: paired openings with both colours. The historical December 21 harness had 48
   openings (96 distinct opening-colour pairs). A 48-game match with `SHARDS=2`
   uses openings 0-23 (shard 0: games 0-23, openings 0-11; shard 1: games 24-47,
   openings 12-23), so every 48-game match below marked "distinct" has 48

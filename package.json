@@ -8,6 +8,8 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "benchmark": "bun scripts/benchmark-engine.mjs",
+    "tactics": "bun scripts/tactics.mjs",
+    "kpk": "bun scripts/kpk.mjs --check",
     "match": "bun scripts/sf-arena.mjs",
     "ab": "bun scripts/ab-arena.mjs",
     "verify": "bun scripts/verify.mjs",

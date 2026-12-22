@@ -9,6 +9,42 @@ Labels come from Stockfish 19 used offline as a numeric teacher (search score
 or static evaluation). Stockfish source code is not used. The binary and all
 datasets stay in the ignored `.anchors/` folder and are never committed.
 
+## December 22, 2026 update — pipeline hardening and small Horizon-labelled pilots
+
+The local training pipeline now blocks the leakage patterns found in the
+audit. The network has no move-counter, castling or en-passant inputs, and is
+antisymmetric under side-to-move flip. Colour reversal is an exact network
+symmetry; file mirroring is only an augmentation. `featureKey` therefore
+deduplicates side/colour-reversal equivalents and includes mirror twins when
+`--mirror 1` (the default) is active. The trainer requires unique game ids and
+records a teacher on every row; `nnue-eval.mjs` refuses overlapping game ids
+and checks mirror exposure too. `nnue-check-run.mjs` verifies a run's splits,
+teacher columns, direct export and checkpoint export.
+
+Two small pilot networks were trained from scratch on **Horizon** positions,
+not Stockfish labels, to test the pipeline end to end:
+
+- Data: `.anchors/experiment/dev.jsonl`, 64 games, 5,183 raw positions, 5,181
+  after feature dedupe, seed 20261222, depth-3 Horizon self-play labels.
+  Holdout: `.anchors/experiment/holdout.jsonl`, 20 different games, 1,636
+  positions, seed 20261223 from game id 5000, 0 dropped overlap.
+- b1: hidden 16, 1 bucket, 10 epochs, int val RMSE 256.35 cp, checksum
+  1861284929. b6: hidden 16, 6 buckets, int val RMSE 270.62 cp, checksum
+  325293552. Both used `--mirror 1`, `--blend 0.5`, `--teacher "Horizon
+  search depth 3"`.
+- On the 1,636-position holdout: classical RMSE 153.32 / MAE 84.80; bundled
+  b6-h32 pure 204.50 / 139.14; bundled blend 0.5 167.35 / 104.77; b1 pure
+  390.19 / 263.97 and mix 232.42 / 160.32; b6 pure 424.05 / 283.67 and mix
+  246.92 / 168.60.
+- Small matches: each pilot mix lost all 4 depth-3 games to classical and
+  went 0/2 at 100 ms. They are rejected and not bundled. The bundled model
+  remains `horizon-nnue-v4-static-b6-h32`.
+
+This is a small, self-labelled experiment, not evidence that NNUE is ready to
+replace classical. The historical Stockfish-labelled datasets below are not
+in the repository, so a fresh 500k-position retrain was not practical in this
+session. Accuracy tables below remain the earlier exploratory results.
+
 ## 1. Datasets
 
 All datasets are JSONL records `{game, ply, fen, cp}` from the side-to-move

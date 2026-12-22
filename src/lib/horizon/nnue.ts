@@ -124,8 +124,9 @@ export function canonicalNnueName(name: string | undefined): string {
 
 /** Decode and validate an encoded model. Returns the reason on failure. */
 export function decodeNnueModel(encoded: NnueEncodedModel): { model: NnueModel | null; error: string } {
-  const meta = encoded.meta as Partial<NnueEncodedModel["meta"]> | undefined;
+  const meta = encoded?.meta as Partial<NnueEncodedModel["meta"]> | undefined;
   if (!meta || typeof meta !== "object") return { model: null, error: "missing metadata" };
+  if (meta.name !== undefined && typeof meta.name !== "string") return { model: null, error: "invalid model name" };
   if (meta.version !== 1 && meta.version !== 2 && meta.version !== 3) {
     return { model: null, error: "unsupported model version" };
   }
@@ -146,7 +147,7 @@ export function decodeNnueModel(encoded: NnueEncodedModel): { model: NnueModel |
     return { model: null, error: "invalid bucket count" };
   }
   if (typeof encoded.b64 !== "string") return { model: null, error: "missing weights" };
-  if (typeof meta.checksum !== "number" || !Number.isInteger(meta.checksum)) {
+  if (typeof meta.checksum !== "number" || meta.checksum !== (meta.checksum >>> 0)) {
     return { model: null, error: "missing checksum" };
   }
   const metaRec = meta as Record<string, unknown>;
@@ -166,15 +167,16 @@ export function decodeNnueModel(encoded: NnueEncodedModel): { model: NnueModel |
     }
     modelBlend = blendMeta;
   }
+  const expected = buckets * NNUE_INPUTS * hidden + hidden;
+  if (encoded.b64.length !== 4 * Math.ceil(expected / 3)) return { model: null, error: "wrong weight count" };
   const bytes = decodeBase64(encoded.b64);
   if (!bytes) return { model: null, error: "invalid base64 weights" };
-  const expected = buckets * NNUE_INPUTS * hidden + hidden;
   if (bytes.length !== expected) return { model: null, error: "wrong weight count" };
   if (nnueChecksum(bytes) !== (meta.checksum >>> 0)) return { model: null, error: "checksum mismatch" };
   // Int8Array view over the decoded bytes (two's complement gives the signed weights).
   const signed = new Int8Array(bytes.buffer, bytes.byteOffset, bytes.length);
-  const w1 = signed.slice(0, buckets * NNUE_INPUTS * hidden);
-  const w2 = signed.slice(buckets * NNUE_INPUTS * hidden);
+  const w1 = signed.subarray(0, buckets * NNUE_INPUTS * hidden);
+  const w2 = signed.subarray(buckets * NNUE_INPUTS * hidden);
   return {
     model: {
       version: meta.version,
@@ -266,17 +268,17 @@ export function nnueGeneration(): number {
 const NNUE_CACHE_BITS = 18;
 const NNUE_CACHE_MASK = (1 << NNUE_CACHE_BITS) - 1;
 const NNUE_CACHE_EMPTY = 0x7fffffff;
-const nnueCacheKeysLo = new Int32Array(1 << NNUE_CACHE_BITS);
-const nnueCacheKeysHi = new Int32Array(1 << NNUE_CACHE_BITS);
-const nnueCacheScores = new Int32Array(1 << NNUE_CACHE_BITS).fill(NNUE_CACHE_EMPTY);
+let nnueCacheKeysLo: Int32Array;
+let nnueCacheKeysHi: Int32Array;
+let nnueCacheScores: Int32Array | undefined;
 
 function clearNnueCache(): void {
-  nnueCacheScores.fill(NNUE_CACHE_EMPTY);
+  nnueCacheScores?.fill(NNUE_CACHE_EMPTY);
 }
 
 /** True when a cached NNUE score exists for this position (for tests). */
 export function nnueCacheHas(board: Board): boolean {
-  if (!getNnueModel()) return false;
+  if (!nnueCacheScores || !getNnueModel()) return false;
   const idx = board.hashLo & NNUE_CACHE_MASK;
   return (
     nnueCacheScores[idx] !== NNUE_CACHE_EMPTY &&
@@ -320,7 +322,7 @@ export function installNnueModel(encoded: NnueEncodedModel): boolean {
 
 /** Enable or disable neural evaluation. It only takes effect with a valid model. */
 export function setNnueEnabled(flag: boolean): void {
-  if (flag) {
+  if (flag && !enabled) {
     getNnueModel();
     // Accumulators may have been skipped while disabled; mark existing boards stale.
     accGeneration++;
@@ -336,6 +338,8 @@ export function nnueActive(): boolean {
 
 /** Set the NNUE/classical blend used by evaluate() while NNUE is active (1 = pure NNUE). */
 export function setNnueBlend(weight: number): void {
+  if (!Number.isFinite(weight)) throw new Error("Invalid NNUE blend");
+  getNnueModel();
   blendWeight = weight < 0 ? 0 : weight > 1 ? 1 : weight;
 }
 
@@ -432,6 +436,33 @@ export function addPieceToPerspective(
   for (let j = 0; j < h; j++) acc[off + j] = acc[off + j]! + w1[base + j]!;
 }
 
+/** Fuse the move's add/subtract rows into one write per output unit.
+ * Parent remains untouched, so unmake only swaps frame references. */
+export function nnueMoveAcc(
+  parent: Int16Array, child: Int16Array, kings: Int32Array,
+  piece: number, from: number, placed: number, to: number, captured: number, capSq: number,
+): void {
+  const current = model!;
+  const hidden = current.hidden;
+  const weights = current.w1;
+  for (let side = 0; side < 2; side++) {
+    const bucket = nnueKingBucket(kings[side]!, side, current.buckets) * NNUE_INPUTS;
+    const remove = (bucket + nnueFeature(side, piece, from)) * hidden;
+    const add = (bucket + nnueFeature(side, placed, to)) * hidden;
+    const offset = side * hidden;
+    if (captured) {
+      const victim = (bucket + nnueFeature(side, captured, capSq)) * hidden;
+      for (let unit = 0; unit < hidden; unit++) {
+        child[offset + unit] = parent[offset + unit]! + weights[add + unit]! - weights[remove + unit]! - weights[victim + unit]!;
+      }
+    } else {
+      for (let unit = 0; unit < hidden; unit++) {
+        child[offset + unit] = parent[offset + unit]! + weights[add + unit]! - weights[remove + unit]!;
+      }
+    }
+  }
+}
+
 /** Copy both accumulators into an undo slot (slot stride is 2 * hidden). */
 export function nnueSaveAcc(acc: Int16Array, dst: Int16Array, slot: number): void {
   const m = getNnueModel();
@@ -455,6 +486,11 @@ export function nnueRestoreAcc(acc: Int16Array, src: Int16Array, slot: number): 
 export function nnueEvaluate(board: Board): number | null {
   const m = getNnueModel();
   if (!m) return null;
+  if (!nnueCacheScores) {
+    nnueCacheKeysLo = new Int32Array(1 << NNUE_CACHE_BITS);
+    nnueCacheKeysHi = new Int32Array(1 << NNUE_CACHE_BITS);
+    nnueCacheScores = new Int32Array(1 << NNUE_CACHE_BITS).fill(NNUE_CACHE_EMPTY);
+  }
   const lo = board.hashLo;
   const hi = board.hashHi;
   const idx = lo & NNUE_CACHE_MASK;

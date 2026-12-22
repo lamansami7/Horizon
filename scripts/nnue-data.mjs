@@ -82,7 +82,7 @@ for (let g = 0; g < games; g++) {
       result = board.inCheck() ? (board.side === 0 ? -1 : 1) : 0;
       break;
     }
-    if (board.isRepetition() || board.isDrawByRule()) break;
+    if (board.isThreefoldRepetition() || board.isDrawByRule()) break;
     const fullPly = board.fullmove * 2 - (board.side === 0 ? 1 : 0);
     const label =
       fullPly >= minPly && fullPly % labelEvery === 0 && (mode === "distill" || fullPly >= minPly + quietMin);
@@ -103,7 +103,7 @@ for (let g = 0; g < games; g++) {
       if (label) {
         const cp = evaluateClassical(board);
         if (Math.abs(cp) <= scoreCap) {
-          appendFileSync(out, JSON.stringify({ game: gameId, ply: fullPly, fen: board.fen(), cp }) + "\n");
+          appendFileSync(out, JSON.stringify({ game: gameId, ply: fullPly, fen: board.fen(), cp, teacher: "Horizon classical" }) + "\n");
           written++;
         } else skipped++;
       }
@@ -116,7 +116,7 @@ for (let g = 0; g < games; g++) {
       bestUci = res.bestMove;
       const cand = res.candidates[0];
       if (label && cand && cand.mate === null && cand.scoreCp !== null && Math.abs(cand.scoreCp) <= scoreCap) {
-        appendFileSync(out, JSON.stringify({ game: gameId, ply: fullPly, fen: board.fen(), cp: cand.scoreCp }) + "\n");
+        appendFileSync(out, JSON.stringify({ game: gameId, ply: fullPly, fen: board.fen(), cp: cand.scoreCp, teacher: `Horizon search depth ${res.depth}` }) + "\n");
         written++;
       } else if (label) skipped++;
       positions++;

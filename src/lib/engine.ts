@@ -56,9 +56,11 @@ export type AnalyzeOptions = {
    * Kept for callers that request a clean decisive search.
    */
   fresh?: boolean;
+  /** Transposition table capacity in MiB (26 by default). */
+  hashMb?: 13 | 26 | 52;
   /** Enable neural evaluation (classical stays the default when unset/false). */
   nnue?: boolean;
-  /** Classical weight (0..1) when blending NNUE with classical evaluation; default 0 (pure NNUE). */
+  /** Classical weight (0..1); 0 = pure NNUE. Omit for the model's recommended blend. */
   nnueBlend?: number;
 };
 
@@ -151,6 +153,14 @@ export class Engine {
     this.worker = null;
   }
 
+  private terminateWorker(): void {
+    this.rejectReady?.(new Error("Horizon worker stopped before startup completed."));
+    this.resolveReady = null;
+    this.rejectReady = null;
+    this.worker?.terminate();
+    this.worker = null;
+  }
+
   private handleMessage(message: WorkerReply): void {
     if (!message) return;
     if (message.type === "ready") {
@@ -201,8 +211,7 @@ export class Engine {
         if (this.pending?.id !== id) return;
         this.pending = null;
         // A hung worker is replaced, so the next search starts clean.
-        this.worker?.terminate();
-        this.worker = null;
+        this.terminateWorker();
         this.spawn();
         reject(new Error("Horizon took too long and was restarted."));
       }, Math.max(1000, allocateMoveTime(options, fenWhiteToMove(fen))) + 8000);
@@ -236,8 +245,7 @@ export class Engine {
     this.pending = null;
     // Terminate the busy worker: a synchronous search cannot read a stop
     // message, and replacing the worker is immediate for Horizon.
-    this.worker?.terminate();
-    this.worker = null;
+    this.terminateWorker();
     pending.resolve(emptyResult(pending.fen));
   }
 
@@ -251,9 +259,6 @@ export class Engine {
       this.pending = null;
       pending.resolve(emptyResult(pending.fen));
     }
-    this.worker?.terminate();
-    this.worker = null;
-    this.resolveReady = null;
-    this.rejectReady = null;
+    this.terminateWorker();
   }
 }

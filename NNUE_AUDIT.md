@@ -6,6 +6,28 @@ task, on top of commit `f81ed3a` (branch
 measured, what was wrong, and why it matters. The later documents describe the
 new design, training results, benchmarks and matches.
 
+**December 22, 2026 update.** A second pass fixed the remaining hazards found
+in this audit and in the current code:
+
+- Training deduplicates by network-equivalent exposure (feature key plus
+  mirror policy), requires globally unique game ids, records the label teacher
+  on every row, validates conflicting teachers, and exports residual/blend
+  metadata from the trainer. `nnue-eval.mjs` now requires the development
+  files, refuses reused game ids, and evaluates the actual runtime blend.
+- `Board` now updates NNUE with one fused parent-to-child frame write
+  (`nnueMoveAcc`) and swaps frame references on unmake, instead of copying
+  both accumulators every ply. Frame arrays are lazy. The NNUE cache is
+  allocated lazily instead of in classical mode.
+- `nnue-validate.mjs` checks runtime inference on 507 positions, all bucket
+  geometries, synthetic 1/6/16/64-bucket models, accumulator drift, fallback,
+  cache clearing and pure-NNUE speed. It now fails on a missing explicitly
+  supplied `--val` file and prints skipped sections rather than a passing
+  null metric.
+- NNUE remains off by default. The bundled model is unchanged, and two
+  Horizon-depth-3-labelled pilot models were rejected (see
+  `NNUE_TRAINING_REPORT.md`). The Stockfish-based holdout numbers below remain
+  exploratory historical measurements, not fresh proof.
+
 **Correction after the independent audit (December 21, 2026).** The holdout
 called "clean" below was found to have exact-FEN overlap with the training
 files: 2,203 of 16,456 static holdout positions (13.4%) and 2,339 of 17,794

@@ -1,7 +1,7 @@
 // Dev-only perft check for Horizon. Compares legal move-tree counts to known
 // reference values. Also checks that makeMove/unmake restores FEN, hash and
 // piece placement after every move.
-import { Board } from "../src/lib/horizon/board.ts";
+import { Board, moveToUci } from "../src/lib/horizon/board.ts";
 
 const CASES = [
   {
@@ -94,6 +94,21 @@ function perft(board, depth, verify) {
 }
 
 let failed = 0;
+if (process.env.DIVIDE) {
+  const depth = Number(process.env.DIVIDE);
+  if (!Number.isInteger(depth) || depth < 1 || depth >= bufs.length) throw new Error("DIVIDE must be 1..15");
+  const board = new Board(process.env.FEN);
+  let total = 0;
+  for (const move of board.legalMoves()) {
+    if (!board.makeMove(move)) throw new Error(`Rejected legal move ${moveToUci(move)}`);
+    const nodes = perft(board, depth - 1, false);
+    board.unmakeMove();
+    console.log(`${moveToUci(move)}: ${nodes}`);
+    total += nodes;
+  }
+  console.log(`Total: ${total}`);
+  process.exit(0);
+}
 for (const c of CASES) {
   for (let d = 1; d <= c.counts.length; d++) {
     if (d > 4 && Number(process.env.PERFT_DEEP) !== 1) continue;

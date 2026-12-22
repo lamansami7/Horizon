@@ -2,10 +2,9 @@
 //
 // Pipeline steps in one command:
 //   1. load JSONL records {fen, cp[, game, ply]}, clean invalid/outlier rows
-//   2. drop exact duplicate FENs, optionally add horizontal-mirror copies
+//   2. deduplicate feature-equivalent positions, optionally add horizontal-mirror copies
 //      (training-time augmentation; validation always uses original FENs)
-//   3. split into train/val by game id (no game appears in both splits;
-//      legacy files without game ids are split in contiguous chunks)
+//   3. split into train/val by game id (no game appears in both splits)
 //   4. train an MLP: 768 half-relative piece-square inputs per own-king bucket
 //      -> H clipped-ReLU units -> antisymmetric output (stm minus opponent)
 //   5. per-epoch validation RMSE, progress log, checkpoint saving, best-model copy
@@ -27,8 +26,10 @@ import {
   canonicalModelName,
   clampAct,
   encodeModel,
+  featureKey,
   featuresFromFen,
   forwardIntFeatures,
+  gameKey,
   isValidBuckets,
   makeRng,
   mirrorFen,
@@ -69,7 +70,7 @@ const patience = Number(arg("patience", 0)); // 0 = train all epochs
 const wd = Number(arg("weight-decay", 1e-5));
 const initW1 = Number(arg("init-w1", 0.06));
 const initW2 = Number(arg("init-w2", 0.5));
-const teacher = String(arg("teacher", ""));
+const declaredTeacher = String(arg("teacher", ""));
 const description = String(arg("description", ""));
 const balancedWeight = Number(arg("balanced-weight", 0)); // D in cp: sample weight = 1 / (1 + (cp/D)^2); 0 = uniform
 const selectMetric = String(arg("select", "rmse")); // rmse | weighted
@@ -77,7 +78,10 @@ const residualScale = Number(arg("residual-scale", 0)); // > 0: labels are corre
 const blend = Number(arg("blend", 0)); // > 0: recommended blend recorded in model metadata
 const valCap = Number(arg("val-cap", 0)); // 0 = evaluate the full validation split
 
-if (!(hidden >= 8 && hidden <= 128)) throw new Error("hidden must be 8..128");
+if (!Number.isInteger(hidden) || hidden < 8 || hidden > 128) throw new Error("hidden must be 8..128");
+if (![epochs, batchSize].every(value => Number.isInteger(value) && value > 0)) throw new Error("Invalid epochs or batch size");
+if (!(valFrac > 0 && valFrac < 1) || !(lr0 > 0 && Number.isFinite(lr0))) throw new Error("Invalid split or learning rate");
+if (!(blend >= 0 && blend <= 1) || !(residualScale >= 0 && Number.isFinite(residualScale))) throw new Error("Invalid model scale");
 mkdirSync(outDir, { recursive: true });
 const logPath = join(outDir, "train.log");
 writeFileSync(logPath, "");
@@ -132,21 +136,20 @@ const readSamples = (files) => {
         outliers++;
         continue;
       }
+      const game = gameKey(rec.game);
+      const labelSource = rec.teacher || declaredTeacher;
+      if (typeof labelSource !== "string" || !labelSource.trim()) throw new Error("Missing label source; supply --teacher for legacy data");
+      if (declaredTeacher && rec.teacher && rec.teacher !== declaredTeacher) throw new Error("Conflicting teacher metadata");
       try {
-        const fs = featuresFromFen(rec.fen, buckets);
-        const side = rec.fen.trim().split(/\s+/)[1] !== "b";
+        featuresFromFen(rec.fen, buckets);
         const sample = {
           fen: rec.fen,
           cp: rec.cp,
-          game: Number.isFinite(rec.game) ? rec.game : null,
+          game,
+          teacher: labelSource,
           ply: Number.isFinite(rec.ply) ? rec.ply : 0,
-          fs,
-          side,
           stats: fenStats(rec.fen),
         };
-        if (useMirror) {
-          sample.fsm = featuresFromFen(mirrorFen(rec.fen), buckets);
-        }
         out.push(sample);
       } catch {
         bad++;
@@ -157,39 +160,34 @@ const readSamples = (files) => {
 };
 
 const raw = readSamples(dataFiles);
-// Drop exact duplicate FENs (keep the first occurrence).
+const teacher = [...new Set(raw.samples.map(sample => sample.teacher))].sort().join("; ");
+// Keep one member of each equivalence class across the entire dataset.
 const seen = new Set();
 const deduped = [];
 let dupes = 0;
 for (const s of raw.samples) {
-  if (seen.has(s.fen)) {
+  const key = featureKey(s.fen, useMirror);
+  if (seen.has(key)) {
     dupes++;
     continue;
   }
-  seen.add(s.fen);
+  seen.add(key);
   deduped.push(s);
 }
-// Assign groups: real game ids when present, contiguous chunks of 64 otherwise.
-let groupOf;
-if (deduped.every((s) => s.game !== null)) {
-  groupOf = (s) => "g" + s.game;
-} else {
-  log("NOTE: records without game ids -> splitting by contiguous chunks of 64 rows");
-  const index = new Map(deduped.map((s, i) => [s, i]));
-  groupOf = (s) => "chunk" + Math.floor(index.get(s) / 64);
-}
-const groupIds = [...new Set(deduped.map(groupOf))];
+seen.clear();
+const groupIds = [...new Set(deduped.map(sample => sample.game))];
+if (groupIds.length < 2) throw new Error("Need at least two distinct games after cleaning");
 const splitRng = makeRng(seed ^ 0x9e3779b9);
 for (let i = groupIds.length - 1; i > 0; i--) {
   const j = Math.floor(splitRng() * (i + 1));
   [groupIds[i], groupIds[j]] = [groupIds[j], groupIds[i]];
 }
-const nValGroups = Math.max(1, Math.round(groupIds.length * valFrac));
+const nValGroups = Math.min(groupIds.length - 1, Math.max(1, Math.round(groupIds.length * valFrac)));
 const valGroups = new Set(groupIds.slice(0, nValGroups));
 let trainAll = [];
 let valAll = [];
 for (const s of deduped) {
-  if (valGroups.has(groupOf(s))) valAll.push(s);
+  if (valGroups.has(s.game)) valAll.push(s);
   else trainAll.push(s);
 }
 const shuffleWith = (arr, rng) => {
@@ -202,13 +200,6 @@ const shuffleWith = (arr, rng) => {
 const dataRng = makeRng(seed);
 shuffleWith(trainAll, dataRng);
 shuffleWith(valAll, dataRng);
-// Move any FEN that still collides across splits (rare identical positions in two games) to train only.
-const valFens = new Set(valAll.map((s) => s.fen));
-const leak = trainAll.filter((s) => valFens.has(s.fen)).length;
-if (leak) {
-  const leaked = new Set(trainAll.filter((s) => valFens.has(s.fen)).map((s) => s.fen));
-  valAll = valAll.filter((s) => !leaked.has(s.fen));
-}
 if (maxSamples > 0 && trainAll.length > maxSamples) trainAll = trainAll.slice(0, maxSamples);
 
 const datasetStats = (() => {
@@ -219,13 +210,12 @@ const datasetStats = (() => {
     rawSamples: raw.samples.length,
     badRows: raw.bad,
     outliers: raw.outliers,
-    duplicateFens: dupes,
+    duplicateFeatures: dupes,
     keptSamples: deduped.length,
     games: groupIds.length,
     valGames: nValGroups,
     trainSamples: trainAll.length,
     valSamples: valAll.length,
-    crossSplitDupesMoved: leak,
   };
   const dist = (arr) => {
     if (!arr.length) return null;
@@ -268,13 +258,13 @@ const datasetStats = (() => {
 
 log(
   `data files=${dataFiles.length} buckets=${buckets} mirror=${useMirror ? 1 : 0} raw=${raw.samples.length} bad=${raw.bad} outliers=${raw.outliers} dupes=${dupes} kept=${deduped.length} ` +
-    `groups=${groupIds.length} valGroups=${nValGroups} train=${trainAll.length} val=${valAll.length} crossSplitDupesMoved=${leak}`,
+    `groups=${groupIds.length} valGroups=${nValGroups} train=${trainAll.length} val=${valAll.length}`,
 );
 // Write the exact splits used (reproducibility).
 const writeSplit = (path, arr) => {
   writeFileSync(
     path,
-    arr.map((s) => JSON.stringify({ game: s.game, ply: s.ply, fen: s.fen, cp: s.cp })).join("\n") + "\n",
+    arr.map(({ game, ply, fen, cp, teacher }) => JSON.stringify({ game, ply, fen, cp, teacher })).join("\n") + "\n",
   );
 };
 writeSplit(join(outDir, "train.jsonl"), trainAll);
@@ -312,34 +302,38 @@ writeFileSync(join(outDir, "dataset.json"), JSON.stringify(datasetStats, null, 2
 
 /* --------------------------- dataset to arrays -------------------------- */
 
-function pack(samples) {
+function pack(samples, augment) {
   const n = samples.length;
-  const f0 = new Int32Array(n * 32);
-  const f1 = new Int32Array(n * 32);
-  const f0m = useMirror ? new Int32Array(n * 32) : null;
-  const f1m = useMirror ? new Int32Array(n * 32) : null;
+  // Even 64 king buckets use at most 49,152 feature rows.
+  const f0 = new Uint16Array(n * 32);
+  const f1 = new Uint16Array(n * 32);
+  const f0m = augment ? new Uint16Array(n * 32) : null;
+  const f1m = augment ? new Uint16Array(n * 32) : null;
   const count = new Uint8Array(n);
   const whiteToMove = new Uint8Array(n);
   const labels = new Float32Array(n);
   const weights = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     const s = samples[i];
-    f0.set(s.fs.f0, i * 32);
-    f1.set(s.fs.f1, i * 32);
-    if (f0m && f1m && s.fsm) {
-      f0m.set(s.fsm.f0, i * 32);
-      f1m.set(s.fsm.f1, i * 32);
+    const features = featuresFromFen(s.fen, buckets);
+    f0.set(features.f0, i * 32);
+    f1.set(features.f1, i * 32);
+    if (augment) {
+      const mirrored = featuresFromFen(mirrorFen(s.fen), buckets);
+      f0m.set(mirrored.f0, i * 32);
+      f1m.set(mirrored.f1, i * 32);
     }
-    count[i] = s.fs.n;
-    whiteToMove[i] = s.side ? 1 : 0;
+    count[i] = features.n;
+    whiteToMove[i] = features.whiteToMove ? 1 : 0;
     labels[i] = s.cp;
     weights[i] = balancedWeight > 0 ? 1 / (1 + (s.cp / balancedWeight) ** 2) : 1;
   }
   return { n, f0, f1, f0m, f1m, count, whiteToMove, labels, weights };
 }
 
-const train = pack(trainAll);
-const val = pack(valAll);
+const train = pack(trainAll, useMirror);
+const val = pack(valAll, false);
+raw.samples.length = deduped.length = trainAll.length = valAll.length = 0;
 
 /* ------------------------------ model init ------------------------------ */
 
@@ -463,7 +457,7 @@ function evaluateSplit(ds, useInt, w1q, w2q) {
   };
 }
 
-appendFileSync(join(outDir, "history.jsonl"), "");
+writeFileSync(join(outDir, "history.jsonl"), "");
 let bestRmse = Infinity;
 let bestEpoch = 0;
 let bestW1 = null;
@@ -631,6 +625,8 @@ const quant = quantize(w1, w2, hidden);
 const valFloat = evaluateSplit(val, false);
 const valInt = evaluateSplit(val, true, quant.w1q, quant.w2q);
 const extraMeta = {
+  ...(residualScale > 0 ? { residual: residualScale } : {}),
+  ...(blend > 0 ? { blend } : {}),
   ...(teacher ? { teacher } : {}),
   ...(description ? { description } : {}),
   trainedSamples: train.n,

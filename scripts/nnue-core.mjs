@@ -56,6 +56,26 @@ export function kingBucket(kingSq, perspective, buckets = NNUE_BUCKET_COUNT) {
   return rankGroup * 3 + fileGroup;
 }
 
+// The network has no clock, EP or castling inputs and is antisymmetric under
+// a side-to-move change. Colour reversal swaps the perspectives exactly.
+// Mirroring is only a training augmentation (the first layer is not tied),
+// so include it when that augmentation is used to prevent exposure leakage.
+export function featureKey(fen, includeMirror = true) {
+  const placement = fen.trim().split(/\s+/, 1)[0];
+  const reversed = placement.split("/").reverse().join("/").replace(/[a-zA-Z]/g, ch =>
+    ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase());
+  const mirror = value => value.split("/").map(rank => [...rank].reverse().join("")).join("/");
+  const keys = [placement, reversed];
+  if (includeMirror) keys.push(mirror(placement), mirror(reversed));
+  return keys.sort()[0];
+}
+
+export function gameKey(game) {
+  if (Number.isSafeInteger(game)) return String(game);
+  if (typeof game === "string" && game.trim()) return game.trim();
+  throw new Error("Missing game id: provide globally unique game ids before splitting or filtering");
+}
+
 /**
  * Parse a FEN and return the active features for both perspectives.
  * f0 = white perspective, f1 = black perspective (32 active inputs max).
@@ -66,7 +86,9 @@ export function featuresFromFen(fen, buckets = 1) {
   }
   const parts = fen.trim().split(/\s+/);
   const rows = (parts[0] ?? "").split("/");
-  if (rows.length !== 8) throw new Error("invalid FEN: " + fen);
+  if (rows.length !== 8 || !/^[wb]$/.test(parts[1] ?? "") || /\d\d/.test(parts[0]) ||
+      parts[0].match(/K/g)?.length !== 1 || parts[0].match(/k/g)?.length !== 1 ||
+      /[pP]/.test(rows[0] + rows[7])) throw new Error("invalid FEN: " + fen);
   const pieces = [];
   const squares = [];
   let whiteKing = -1;
